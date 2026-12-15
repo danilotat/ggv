@@ -63,6 +63,7 @@ pub(super) enum Sub {
     Color,
     /// A variant track's site colouring.
     Sites(usize),
+    SvRead(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +129,7 @@ pub(super) enum Opt {
     /// "Tag" with a field for its two letters (group or colour by any read tag).
     Tag,
     Sites(SiteColor),
+    SvRead(String, u64, bool, Option<u8>),
 }
 
 const SORTS: [SortBy; 5] = [SortBy::Base, SortBy::Strand, SortBy::MappingQuality, SortBy::Start, SortBy::InsertSize];
@@ -180,6 +182,11 @@ impl App {
             let mut here = vec![Entry::SortBase, Entry::Open(Sub::Sort), Entry::Open(Sub::Group), Entry::Open(Sub::Color)];
             if m.read.is_some() {
                 here.push(Entry::ReadDetails);
+                if let Some(Hit::Track(i)) = m.hit
+                    && !self.sub_opts(m, Sub::SvRead(i)).is_empty()
+                {
+                    here.push(Entry::Open(Sub::SvRead(i)));
+                }
             }
             groups.push(here);
             groups.push([Toggle::SoftClips, Toggle::LinkSplits, Toggle::ViewPairs].map(Entry::Toggle).to_vec());
@@ -206,6 +213,16 @@ impl App {
                 let Some(v) = self.variants.get(i) else { return Vec::new() };
                 std::iter::once(Opt::Sites(SiteColor::AlleleFrequency)).chain(v.info_fields.iter().map(|f| Opt::Sites(SiteColor::Info(f.id.clone())))).collect()
             }
+            Sub::SvRead(i) => {
+                let (Some(read), Some(track)) = (&m.read, self.tracks.get(i)) else { return Vec::new() };
+                let mate = read.mate.and_then(|m| {
+                    let contig = track.contigs().get(usize::try_from(m.contig_id).ok()?)?;
+                    Some(Opt::SvRead(contig.name.clone(), u64::try_from(m.pos).ok()?, m.reverse, None))
+                });
+                mate.into_iter().chain(read.supplementary.iter().map(|sa| {
+                    Opt::SvRead(sa.contig.clone(), sa.pos, sa.reverse, Some(sa.mapq))
+                })).collect()
+            }
         }
     }
 
@@ -217,6 +234,7 @@ impl App {
             Entry::Open(Sub::Color) => "Color by".into(),
             Entry::Open(Sub::Sites(_)) => "Color sites".into(),
             Entry::ReadDetails => "Read details".into(),
+            Entry::Open(Sub::SvRead(_)) => "Open in SV View".into(),
             Entry::Toggle(t) => t.label().into(),
             Entry::CopyPosition => "Copy position".into(),
             Entry::Bookmark => "Bookmark position".into(),
@@ -232,6 +250,7 @@ impl App {
             Sub::Group => sentence(&group_label(self.style.group)),
             Sub::Color => sentence(&color_text(self.style.color).replace("tag:", "tag ")),
             Sub::Sites(i) => self.variants.get(i).map_or_else(String::new, |v| sentence(v.color.name())),
+            Sub::SvRead(_) => String::new(),
         }
     }
 
@@ -244,6 +263,11 @@ impl App {
             Opt::Tag => "Tag".into(),
             Opt::Sites(SiteColor::AlleleFrequency) => "Allele frequency (AF)".into(),
             Opt::Sites(SiteColor::Info(id)) => id.clone(),
+            Opt::SvRead(contig, pos, reverse, mapq) => {
+                let strand = if *reverse { "−" } else { "+" };
+                let (kind, quality) = mapq.map_or(("Mate", String::new()), |q| ("Split", format!(" · MAPQ {q}")));
+                format!("{kind} {contig}:{} ({strand}{quality})", commas(pos + 1))
+            }
         }
     }
 
@@ -258,6 +282,7 @@ impl App {
                 _ => false,
             },
             Opt::Sites(c) => matches!(sub, Sub::Sites(i) if self.variants.get(i).is_some_and(|v| v.color == *c)),
+            Opt::SvRead(..) => false,
         }
     }
 
@@ -331,6 +356,11 @@ impl App {
                     && let Some(v) = self.variants.get_mut(i)
                 {
                     v.color = c;
+                }
+            }
+            Opt::SvRead(contig, pos, _, _) => {
+                if let (Sub::SvRead(i), Some(read)) = (sub, m.read.as_ref()) {
+                    self.open_read_in_sv(i, read, &contig, pos);
                 }
             }
         }

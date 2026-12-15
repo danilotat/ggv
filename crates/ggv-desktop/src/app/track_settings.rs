@@ -325,6 +325,7 @@ impl App {
         let mut copy = None;
         let mut go: Option<(String, u64)> = None;
         let mut beside: Option<(String, u64)> = None;
+        let mut in_sv = None;
         let spot = self.window_pos(ctx, 260.0);
         super::tool_window::ToolWindow::new("Read details", egui::Id::unique(("read-details", self.reference_slot)))
             .placed(spot, self.pane_settled())
@@ -346,7 +347,8 @@ impl App {
                     }
                 });
                 if let Some(m) = read.mate
-                    && let Some(c) = contigs.get(m.contig_id.max(0) as usize)
+                    && m.pos >= 0 && m.contig_id >= 0
+                    && let Some(c) = contigs.get(m.contig_id as usize)
                 {
                     let at = (c.clone(), m.pos.max(0) as u64);
                     ui.horizontal(|ui| {
@@ -355,6 +357,9 @@ impl App {
                         }
                         if ui.button("View mate in split screen").on_hover_text("Open a pane beside this one at the mate, the read selected in both").clicked() {
                             beside = Some(at.clone());
+                        }
+                        if ui.button("Open in SV View").on_hover_text(if m.reverse { "Mapped mate (−)" } else { "Mapped mate (+)" }).clicked() {
+                            in_sv = Some(at.clone());
                         }
                     });
                 }
@@ -367,9 +372,15 @@ impl App {
                         if ui.button("In split screen").on_hover_text("Open a pane beside this one at this part, the read selected in both").clicked() {
                             beside = Some((sa.contig.clone(), sa.pos));
                         }
+                        if ui.button("Open in SV View").clicked() {
+                            in_sv = Some((sa.contig.clone(), sa.pos));
+                        }
                     });
                 }
             });
+        if let Some((contig, pos)) = in_sv {
+            self.open_read_in_sv(i, read, &contig, pos);
+        }
         if let Some(seq) = copy {
             self.copy_read(ctx, i, read, seq);
         }

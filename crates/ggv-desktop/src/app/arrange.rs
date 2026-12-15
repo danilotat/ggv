@@ -301,14 +301,15 @@ impl App {
                 if !self.contigs.is_empty() && ve - vs > super::read_window() as f64 {
                     return Some((READS_TOP + NOTE_H, true));
                 }
-                let cur = self.tracks[i].current.as_ref()?;
+                let track = &self.tracks[i];
+                let cur = track.current.as_ref()?;
                 let (reads, _) = cur.view.reads.as_ref()?;
                 // Reads loaded around the view but none on it: coverage and "No reads in view",
                 // not a tall empty band sized to rows off screen.
-                if !super::reads_in_view(reads, &cur.packed, vs, ve) {
+                if !super::reads_in_view(reads, track.displayed_pack(cur), vs, ve) {
                     return Some((READS_TOP + NOTE_H, true));
                 }
-                let rl = crate::tracks::row_layout(&cur.packed, cur.style);
+                let rl = crate::tracks::row_layout(track.displayed_pack(cur), cur.style);
                 Some((READS_TOP + rl.content_height() + 12.0, false))
             }
             Hit::Genes(i) => {
@@ -361,6 +362,19 @@ impl App {
                 items.push((k, hit));
                 continue;
             }
+            if self.sv_view.coordinated {
+                // Both panes use geometry independent of local annotations and row counts.
+                // Keep the saved arrangement's order, collapse state and explicit heights.
+                let h = self.arrangement.heights.get(&k).copied().unwrap_or(match hit {
+                    Hit::Track(_) => MIN_SECTION_H,
+                    Hit::Variants(_) => 115.0,
+                    Hit::Genes(_) => 90.0,
+                    Hit::Signal(_) => 75.0,
+                });
+                fits.push(Fit { h, min: h, want: h, align: k.0 == Kind::Alignments });
+                items.push((k, hit));
+                continue;
+            }
             let content = self.content_height(hit);
             let readable = self.readable_height(hit);
             let mut h = match self.arrangement.heights.get(&k).copied().or_else(|| self.natural_height(hit)) {
@@ -376,8 +390,14 @@ impl App {
             fits.push(Fit { h, min: readable.min(h), want, align: k.0 == Kind::Alignments });
             items.push((k, hit));
         }
+        if self.sv_view.coordinated
+            && let Some(fit) = fits.last_mut().filter(|fit| fit.align)
+        {
+            // Extra viewport height can extend the final alignment track without moving any baseline.
+            fit.want = avail.max(fit.h);
+        }
         let total: f32 = fits.iter().map(|f| f.h).sum();
-        if total > avail {
+        if total > avail && !self.sv_view.coordinated {
             squeeze(&mut fits, total - avail);
         }
         // (After squeezing to whole points, what rounding left.)

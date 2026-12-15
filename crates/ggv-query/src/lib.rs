@@ -17,7 +17,7 @@ pub use ggv_model::splice_motif as motif;
 pub use junctions::{Junction, JunctionOptions, Junctions, junctions};
 pub use repeat::{RepeatAllele, RepeatLengths, RepeatRead, repeat_flank, repeat_lengths};
 pub use summary::{RegionSummary, SummaryOptions, VariableSite, summarize};
-pub use sv::{SvEvent, SvKind, SvSite, SvSupport, sv_events, sv_support};
+pub use sv::{SvAlignment, SvEvidence, SvEvent, SvKind, SvSite, SvSupport, cigar_reference_span, classify_alignment, sv_events, sv_support};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -563,6 +563,7 @@ mod tests {
             mismatches: vec![],
             soft_clip_left: 5,
             soft_clip_right: 0,
+            terminal_soft_clips: [false; 2],
             clip_mismatches: vec![],
             haplotype: Some(2),
             read_group: Some("rg1".into()),

@@ -15,6 +15,7 @@ mod overview;
 mod palette;
 mod tool_window;
 mod tools;
+mod sv_view;
 mod track_settings;
 mod variant_info;
 mod workspace;
@@ -204,6 +205,7 @@ pub struct SplitRequest {
 }
 
 pub struct App {
+    pub(crate) sv_view: sv_view::Pane,
     tracks: Vec<Track>,
     variants: Vec<VariantTrack>,
     genes: Vec<GeneTrack>,
@@ -538,6 +540,7 @@ impl App {
             track_settings: None,
             look_draft: None,
             read_details: None,
+            sv_view: Default::default(),
             selected_read: args.select_read.clone(),
             variant_popup: None,
             selection: None,
@@ -711,7 +714,7 @@ impl App {
             s.locus = s.panes[0].locus.clone().or(s.locus);
             s.highlight = s.panes[0].highlight.clone();
         }
-        if whole_window || s.panes.len() > 1 {
+        if whole_window || s.panes.len() > 1 || s.sv.is_some() {
             self.pending_panes = Some(s.clone());
         }
         // What was picked in the old workspace names contigs by index: in another genome the
@@ -2170,7 +2173,10 @@ impl App {
         self.reference = Some((Arc::new(view), set, (OWN, self.generation)));
     }
 
-    fn layout(&self, rect: Rect) -> Layout {
+    fn layout(&self, mut rect: Rect) -> Layout {
+        if let Some(height) = self.sv_view.shared_height {
+            rect.max.y = rect.bottom().min(rect.top() + height);
+        }
         // In the order and at the sizes the person chose (see `arrange`).
         self.arrange(rect)
     }
@@ -3133,8 +3139,18 @@ impl App {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (full, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let previous_width = self.width;
         self.width = full.width().max(1.0);
+        self.sv_view.resized = self.sv_view.active && self.width != previous_width;
+        if self.sv_view.resized && self.pending_goto.is_none() {
+            self.ppb *= f64::from(self.width) / f64::from(previous_width);
+        }
+        if self.sv_view.coordinated && self.canvas_rect.height() != full.height() {
+            ui.ctx().request_repaint();
+        }
         self.canvas_rect = full;
+        self.sv_view.visible.clear();
+        self.validate_sv_draws();
         let ppp = ui.ctx().pixels_per_point();
         self.poll_genes();
         self.poll_signals();
@@ -3184,6 +3200,7 @@ impl App {
             v.scroll_y = v.scroll_y.clamp(0.0, v.max_scroll(section.height()));
         }
         self.update_tracks(ppp);
+        self.validate_sv_draws();
 
         let painter = ui.painter_at(rect);
         let (vs, ve) = self.visible();
@@ -3208,7 +3225,7 @@ impl App {
             }
             let mut uniforms = self.uniforms(section, vs, cur.view.region.start, t.scroll_y, ppp);
             uniforms.cov_scale = cov_scale;
-            gpu::paint(&painter.with_clip_rect(section), section, t.id, uniforms, cur.instances.clone(), std::mem::take(&mut retire));
+            gpu::paint(&painter.with_clip_rect(section), section, t.id, uniforms, t.sv.as_ref().map_or(&cur.instances, |draw| &draw.instances).clone(), std::mem::take(&mut retire));
         }
         for (v, section) in self.variants.iter().zip(&layout.variants) {
             let Some(cur) = &v.current else { continue };
@@ -3268,6 +3285,7 @@ impl App {
         self.draw_arranging(&painter, &layout);
         self.draw_stack_bar(&painter, &layout);
         self.draw_flash(&painter, rect);
+        self.collect_sv_visible(&layout, rect, response.hover_pos());
 
         if response.secondary_clicked()
             && let Some(p) = response.interact_pointer_pos()
@@ -3401,10 +3419,10 @@ impl App {
                 let (reads, _) = cur.view.reads.as_ref()?;
                 // No rows to scroll when none of the loaded reads is on screen.
                 let (vs, ve) = self.visible();
-                if !reads_in_view(reads, &cur.packed, vs, ve) {
+                if !reads_in_view(reads, t.displayed_pack(cur), vs, ve) {
                     return None;
                 }
-                let rl = tracks::row_layout(&cur.packed, cur.style);
+                let rl = t.row_layout(cur.style)?;
                 let area = below(READS_TOP);
                 RowScroll { area, scroll: t.scroll_y, max: (rl.content_height() - area.height() + 12.0).max(0.0), rows: rl.rows, pitch: rl.pitch, noun: "rows" }
             }
@@ -3530,11 +3548,11 @@ impl App {
         let cur = t.current.as_ref()?;
         let (reads, _) = cur.view.reads.as_ref()?;
         let y = pos.y - section.top() - READS_TOP + t.scroll_y;
-        if y < 0.0 {
+        if y < 0.0 || (t.sv.is_some() && pos.y < section.top() + READS_TOP) {
             return None;
         }
-        let rl = tracks::row_layout(&cur.packed, cur.style);
-        let row = cur.packed.rows.get((y / rl.pitch) as usize)?;
+        let rl = tracks::row_layout(t.displayed_pack(cur), cur.style);
+        let row = t.displayed_pack(cur).rows.get((y / rl.pitch) as usize)?;
         let base = (vs + f64::from(pos.x - section.left()) / self.ppb).floor().max(0.0) as u64;
         // Shown soft clips are part of the read (packing gives them room).
         let ext = |r: &AlignedRead| ggv_layout::extent(r, cur.style.soft_clips);
@@ -3701,6 +3719,14 @@ impl App {
         {
             let (vs, _) = self.visible();
             let hit = layout.hit(p.y);
+            if self.sv_view.active {
+                let key = match hit {
+                    Some(Hit::Track(i)) => self.read_at(i, layout.sections[i], p, vs)
+                        .and_then(|r| self.sv_selection(i, r)),
+                    _ => None,
+                };
+                self.sv_view.selection = Some(key);
+            }
             self.selected_read = match hit {
                 Some(Hit::Track(i)) => self.read_at(i, layout.sections[i], p, vs).map(|r| r.name.clone()),
                 _ => None,
@@ -4102,6 +4128,23 @@ impl App {
         let ink = self.header_ink(Hit::Track(i));
         painter.rect_filled(Rect::from_min_size(Pos2::new(section.left(), top + 1.0), Vec2::new(section.width(), HEADER_H - 1.0)), 0.0, ink.fill);
         let mut header = self.alignment_title(i);
+        if let Some(draw) = &t.sv {
+            let evidence = if draw.rows.supporting_shared > 0 {
+                format!(" · {} support selected allele", draw.rows.supporting_shared)
+            } else {
+                String::new()
+            };
+            header = if self.sv_view.coordinated {
+                format!("SV linked · {} of {} shared shown{evidence}  ·  {header}", draw.rows.displayed, draw.rows.shared)
+            } else if let Some(n) = draw.rows.supporting_alignments {
+                format!("SV evidence · {n} supporting alignments shown  ·  {header}")
+            } else {
+                format!("SV evidence unresolved  ·  {header}")
+            };
+            if draw.rows.packed.hidden_reads > 0 {
+                header.push_str("  ·  row limit");
+            }
+        }
         if let Some(e) = t.current.as_ref().and_then(|c| c.style.filter.expr) {
             header.push_str(&format!("  ·  filter: {}", crate::expr::text(e)));
         }
@@ -4150,7 +4193,7 @@ impl App {
             self.draw_junctions(painter, section, vs, ve, t, view, cur.style);
         }
 
-        let packed = &cur.packed;
+        let packed = t.displayed_pack(cur);
         let Some((reads, _)) = &view.reads else {
             painter.text(
                 Pos2::new(section.left() + 4.0, top + READS_TOP + 4.0),
@@ -4171,6 +4214,8 @@ impl App {
         if !in_view {
             let why = if reads.is_empty() {
                 "No reads here".to_owned()
+            } else if t.sv.is_some() && packed.rows.is_empty() {
+                "No reads displayed with these filters and SV background settings".to_owned()
             } else if packed.rows.is_empty() {
                 format!("No reads pass the read filters here ({} hidden)", commas(reads.len() as u64))
             } else {
@@ -4206,7 +4251,7 @@ impl App {
         }
 
         // The selected read's alignments (mate, split parts), outlined wherever they are loaded.
-        if let Some(name) = &self.selected_read {
+        if !self.sv_view.active && let Some(name) = &self.selected_read {
             let first = (t.scroll_y / rl.pitch).floor() as usize;
             let last = (((t.scroll_y + section.height() - READS_TOP) / rl.pitch).ceil() as usize).min(packed.rows.len());
             for r in first..last {
@@ -4236,6 +4281,12 @@ impl App {
         for r in first_row..last_row {
             let y = top + READS_TOP + r as f32 * rl.pitch - t.scroll_y;
             for read in visible_in_row(reads, &packed.rows[r], vs, ve) {
+                if let Some(draw) = &t.sv
+                    && draw.dim
+                    && !packed.rows[r].iter().any(|&i| std::ptr::eq(read, &reads[i]) && draw.rows.prominent.contains(&i))
+                {
+                    continue;
+                }
                 if letters {
                     let clipped = if cur.style.soft_clips { &read.clip_mismatches[..] } else { &[] };
                     let from = read.mismatches.partition_point(|m| (m.pos as f64) < vs.floor());
@@ -4303,7 +4354,7 @@ impl App {
         }
 
         // Read under the pointer.
-        let packed = &cur.packed;
+        let packed = t.displayed_pack(cur);
         let Some((reads, _)) = &view.reads else { return };
         if y < READS_TOP {
             return;
@@ -4311,10 +4362,12 @@ impl App {
         let rl = tracks::row_layout(packed, cur.style);
         let row = ((y - READS_TOP + t.scroll_y) / rl.pitch).floor() as usize;
         let Some(row_reads) = packed.rows.get(row) else { return };
-        let k = row_reads.partition_point(|&i| reads[i].end <= base);
+        let clips = t.sv.is_some() && cur.style.soft_clips;
+        let extent = |r| ggv_layout::extent(r, clips);
+        let k = row_reads.partition_point(|&i| extent(&reads[i]).1 <= base);
         let Some(&idx) = row_reads.get(k) else { return };
         let r = &reads[idx];
-        if r.start > base {
+        if extent(r).0 > base {
             return;
         }
 
@@ -4328,7 +4381,16 @@ impl App {
             egui::StrokeKind::Outside,
         );
 
-        show_tooltip(response, self.read_lines(i, r, base));
+        let mut lines = self.read_lines(i, r, base);
+        if let Some(draw) = &t.sv {
+            if let Some(link) = draw.rows.linked.iter().find(|link| link.row == row) {
+                lines.push(format!("SV View · {}", link.relationship.label()));
+            }
+            if let Some(evidence) = draw.rows.evidence.get(&idx) {
+                lines.push(sv_evidence_label(*evidence));
+            }
+        }
+        show_tooltip(response, lines);
     }
 
     /// A read's summary, as its hover and its details window show it: name and track, place,
@@ -4932,6 +4994,19 @@ impl App {
         }
         lines.push("click for every INFO field".to_owned());
         show_tooltip(response, lines);
+    }
+}
+
+fn sv_evidence_label(evidence: ggv_query::SvEvidence) -> String {
+    use ggv_query::SvEvidence;
+    match evidence {
+        SvEvidence::Cigar(n) => format!("Selected allele · supporting CIGAR event ({n} bp)"),
+        SvEvidence::Split => "Selected allele · supporting split".into(),
+        SvEvidence::Reference => "Selected allele · reference".into(),
+        SvEvidence::OtherAllele => "Selected allele · other allele".into(),
+        SvEvidence::Clipped => "Selected allele · clipped at breakpoint".into(),
+        SvEvidence::Insufficient => "Selected allele · insufficient evidence".into(),
+        SvEvidence::Unresolved => "Selected allele · evidence unresolved".into(),
     }
 }
 

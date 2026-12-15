@@ -210,6 +210,10 @@ impl App {
         let min_width = (tables + inner).max(super::tool_window::MIN_WIDTH).min(screen.width() * 0.6);
         let mut open = true;
         let mut copy = false;
+        let inspections: Vec<_> = (0..var.alts.len())
+            .filter_map(|i| crate::sv::VariantContext::from_allele(&p.contig, var, i))
+            .collect();
+        let mut inspection = None;
         super::tool_window::ToolWindow::new("Variant details", id)
             .placed(spot, self.pane_settled())
             .default_width(WIDTH.max(min_width))
@@ -217,6 +221,24 @@ impl App {
             .show(ctx, &mut open, |ui| {
                 super::inspector::visible_scroll_bars(ui);
                 header(ui, p, raw.as_ref());
+                match inspections.as_slice() {
+                    [variant] => {
+                        if ui.button("Inspect breakpoints").clicked() {
+                            inspection = Some(variant.clone());
+                        }
+                    }
+                    variants if !variants.is_empty() => {
+                        ui.menu_button("Inspect breakpoints", |ui| {
+                            for variant in variants {
+                                if ui.button(&variant.label).clicked() {
+                                    inspection = Some(variant.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
                 let body_h = (screen.height() * 0.6).clamp(160.0, 560.0);
                 egui::ScrollArea::vertical().id_salt("variant-body").max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = super::tool_window::GAP;
@@ -267,6 +289,10 @@ impl App {
             });
         if copy {
             ctx.copy_text(text);
+        }
+        if let Some(variant) = inspection {
+            self.inspect_breakpoints(variant, false);
+            open = false;
         }
         if !open {
             self.variant_popup = None;

@@ -410,6 +410,10 @@ pub fn max_units(coverage: &Coverage, index: &DepthIndex, start: u64, end: u64, 
 
 /// One alignment track: coverage and reads, positioned within the track's own section.
 pub fn build(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style) -> Vec<Instance> {
+    build_sv(view, coverage, packed, style, None)
+}
+
+pub fn build_sv(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style, prominent: Option<&std::collections::HashSet<usize>>) -> Vec<Instance> {
     let mut b = Builder { out: Vec::new(), origin: view.region.start };
     coverage_instances(&mut b, view, coverage, style.coverage_scale, style.detail);
 
@@ -429,7 +433,13 @@ pub fn build(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style
         for (r, row) in packed.rows.iter().enumerate() {
             let y = READS_TOP + r as f32 * rl.pitch;
             for &i in row {
+                let from = b.out.len();
                 read(&mut b, &reads[i], y, rl.row_h, style, sizes.as_ref(), coarse.as_ref());
+                if prominent.is_some_and(|p| !p.contains(&i)) {
+                    for instance in &mut b.out[from..] {
+                        instance.color = (instance.color & 0x00ff_ffff) | ((instance.color >> 24) / 4 << 24);
+                    }
+                }
             }
             // Linked split reads: a thin blue line from each part to the next; pairs: a grey
             // one across the insert, as IGV draws it.
@@ -824,6 +834,7 @@ mod tests {
             mismatches: vec![],
             soft_clip_left: 0,
             soft_clip_right: 0,
+            terminal_soft_clips: [false; 2],
             clip_mismatches: vec![],
             haplotype: None,
             read_group: None,

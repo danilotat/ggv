@@ -8,7 +8,7 @@ use eframe::egui::{self, Stroke};
 
 use crate::{
     app::{App, Args},
-    gpu, session,
+    gpu, session, sv,
     session::Session,
     tracks::Style,
 };
@@ -49,6 +49,15 @@ pub struct Shell {
     reported_selection: Vec<serde_json::Value>,
     /// Panes scroll and zoom together, keeping their offsets.
     linked: bool,
+    sv: Option<sv::Settings>,
+    sv_background: ggv_layout::sv::Background,
+    sv_selection: Option<sv::Selection>,
+    /// Stable IDs of the tour stop and its temporary partner.
+    tour_sv_pair: Option<(u64, u64)>,
+    sv_job: Option<std::sync::mpsc::Receiver<sv::Finished>>,
+    sv_applied: Option<sv::RequestKey>,
+    sv_observed: Option<(sv::RequestKey, std::time::Instant)>,
+    sv_status: String,
     /// The active pane's view last frame (pane, contig, centre, points per base).
     last_view: Option<(usize, String, f64, f64)>,
     /// Where `ggv mcp --attach` reaches this window (none for scripted runs).
@@ -114,6 +123,14 @@ impl Shell {
             armed: false,
             reported_selection: Vec::new(),
             linked,
+            sv: None,
+            sv_background: Default::default(),
+            sv_selection: None,
+            tour_sv_pair: None,
+            sv_job: None,
+            sv_applied: None,
+            sv_observed: None,
+            sv_status: String::new(),
             last_view: None,
             attach,
             marks: Vec::new(),
@@ -161,7 +178,19 @@ impl Shell {
         if self.panes.len() < 2 {
             return;
         }
+        if let Some(settings) = &mut self.sv {
+            if settings.panes.contains(&i) {
+                self.set_sv(None);
+            } else {
+                for pane in &mut settings.panes {
+                    if *pane > i { *pane -= 1; }
+                }
+            }
+        }
         let mut gone = self.panes.remove(i);
+        if self.tour_sv_pair.is_some_and(|(a, b)| a == gone.sv_pane_id() || b == gone.sv_pane_id()) {
+            self.tour_sv_pair = None;
+        }
         // Its GPU buffers are freed by the next paint of a pane that remains.
         let slots = gone.take_slots();
         self.panes[0].retire(slots);
@@ -236,6 +265,7 @@ impl Shell {
     /// A session was opened in the active pane: that pane becomes the first, and the others
     /// are rebuilt from the session (none when it saved one pane).
     fn rebuild_panes(&mut self, ctx: &egui::Context, s: &Session) {
+        self.tour_sv_pair = None;
         let mut first = self.panes.remove(self.active);
         // Its place is fitted again at the width it ends up with.
         first.refit(s);
@@ -252,6 +282,7 @@ impl Shell {
         }
         self.linked = false;
         self.relink = Some(s.linked);
+        self.set_sv(s.sv.clone());
         let active = s.active_pane.unwrap_or(1).clamp(1, self.panes.len()) - 1;
         self.set_active(active);
         self.last_view = None;
@@ -267,7 +298,7 @@ impl Shell {
 
     /// Tells sessions saved from a pane (Save session, agents) about the other panes.
     fn record_workspace(&self) {
-        session::set_workspace(self.panes.iter().map(App::pane_view).collect(), self.relink.unwrap_or(self.linked), self.active);
+        session::set_workspace(self.panes.iter().map(App::pane_view).collect(), self.relink.unwrap_or(self.linked), self.active, self.sv.clone());
     }
 
     /// Saves the window to the last session every so often (when it changed), so a crash or a
@@ -301,7 +332,22 @@ impl Shell {
     /// zoom), or to the same place when the active pane changed contig.
     fn follow(&mut self) {
         let Some((contig, center, ppb)) = self.panes[self.active].view_state() else { return };
-        if self.linked
+        if let Some(settings) = &self.sv {
+            if let Some((pane, prev_contig, prev_center, prev_ppb)) = self.last_view.as_ref()
+                && *pane == self.active && prev_contig == &contig
+                && (*prev_center != center || *prev_ppb != ppb)
+                && settings.panes.contains(&self.active) && !self.panes[self.active].sv_view.resized
+            {
+                let zoom = ppb / prev_ppb;
+                let fraction = (center - prev_center) / (self.panes[self.active].sv_viewport_width() * zoom).max(1.0);
+                for &j in &settings.panes {
+                    if j != self.active && let Some((c, oc, op)) = self.panes[j].view_state() {
+                        let shift = fraction * self.panes[j].sv_viewport_width();
+                        self.panes[j].follow(&c, oc + shift, op * zoom);
+                    }
+                }
+            }
+        } else if self.linked
             && let Some((pane, prev_contig, prev_center, prev_ppb)) = self.last_view.clone()
             && pane == self.active
             && (prev_contig != contig || prev_center != center || prev_ppb != ppb)
@@ -318,6 +364,199 @@ impl Shell {
             }
         }
         self.last_view = Some((self.active, contig, center, ppb));
+    }
+
+    fn set_sv(&mut self, settings: Option<sv::Settings>) {
+        self.sv = settings.filter(|s| {
+            matches!(s.panes.len(), 1 | 2)
+                && s.panes.iter().all(|&p| p < self.panes.len())
+                && s.panes.windows(2).all(|p| p[0] + 1 == p[1])
+                && (s.panes.len() == 2 || s.variant.is_some())
+        });
+        if let Some(s) = &self.sv {
+            self.sv_background = s.background;
+        }
+        self.sv_applied = None;
+        self.sv_observed = None;
+        self.sv_selection = None;
+        self.last_view = None;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            pane.clear_sv_draws();
+            let active = self.sv.as_ref().is_some_and(|s| s.panes.contains(&i));
+            pane.set_sv_active(active);
+            pane.sv_view.coordinated = active && self.sv.as_ref().is_some_and(|s| s.panes.len() == 2);
+        }
+    }
+
+    fn sv_controls(&mut self, ui: &mut egui::Ui) {
+        use ggv_layout::sv::Background;
+        let mut enabled = self.sv.is_some();
+        if ui.checkbox(&mut enabled, "SV View").on_hover_text("Align shared molecules across two loci").changed() {
+            let first = self.active.min(self.panes.len().saturating_sub(2));
+            self.set_sv(enabled.then(|| sv::Settings {
+                panes: vec![first, first + 1], background: self.sv_background, variant: None,
+            }));
+        }
+        if let Some(settings) = &mut self.sv {
+            egui::ComboBox::from_id_salt("sv-background")
+                .selected_text(format!("{:?} background", settings.background))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.background, Background::Show, "Show background");
+                    ui.selectable_value(&mut settings.background, Background::Dim, "Dim background");
+                    ui.selectable_value(&mut settings.background, Background::Hide, "Hide background");
+                });
+            self.sv_background = settings.background;
+            let panes = if let [a, b] = settings.panes[..] {
+                format!("Panes {} and {}", a + 1, b + 1)
+            } else {
+                format!("Pane {}", settings.panes[0] + 1)
+            };
+            let text = settings.variant.as_ref().map_or_else(|| panes.clone(), |v| format!("{panes} · {}", v.label));
+            let label = ui.label(egui::RichText::new(text).weak());
+            if let Some(v) = &settings.variant {
+                let endpoint = |e: &sv::Endpoint| format!("{}:{}{}", e.contig, e.pos + 1, match e.forward {
+                    Some(true) => " (+)", Some(false) => " (−)", None => "",
+                });
+                let partner = v.right.as_ref().map_or_else(String::new, |right| format!(" → {}", endpoint(right)));
+                label.on_hover_text(format!("{}{}", endpoint(&v.left), partner));
+                if v.site.is_none() {
+                    ui.label("Allele evidence unresolved");
+                }
+            }
+            if !self.sv_status.is_empty() {
+                ui.label(egui::RichText::new(&self.sv_status).weak());
+            }
+        }
+    }
+
+    fn open_sv_request(&mut self, ctx: &egui::Context, pane: usize) {
+        let Some(request) = self.panes[pane].sv_view.request.take() else { return };
+        let origin = self.panes[pane].sv_pane_id();
+        let mut participants = vec![pane];
+        if let Some(locus) = request.partner {
+            let existing = request.tour && pane + 1 < self.panes.len()
+                && self.tour_sv_pair == Some((origin, self.panes[pane + 1].sv_pane_id()));
+            if existing {
+                self.panes[pane + 1].sv_goto(&locus);
+            } else {
+                if self.panes.len() == MAX_PANES {
+                    self.panes[pane].notify(format!("Close a pane before opening the SV partner at {locus}"));
+                    return;
+                }
+                self.set_active(pane);
+                let before = self.panes.len();
+                self.split_at(ctx, Some(session::PaneView { locus: Some(locus), highlight: None }), None);
+                if self.panes.len() == before { return; }
+                let partner = self.panes.pop().expect("new pane");
+                self.panes.insert(pane + 1, partner);
+                self.marks.clear();
+                self.reported_selection.clear();
+                if request.tour {
+                    self.tour_sv_pair = Some((origin, self.panes[pane + 1].sv_pane_id()));
+                }
+            }
+            participants.push(pane + 1);
+        }
+        if let Some(primary) = request.primary {
+            self.panes[pane].sv_goto(&primary);
+        }
+        self.set_active(pane);
+        self.set_sv(Some(sv::Settings { panes: participants, background: self.sv_background, variant: request.variant }));
+        self.sv_selection = request.selection;
+        ctx.request_repaint();
+    }
+
+    fn finish_tour_sv_stop(&mut self, pane: usize) {
+        let origin = self.panes[pane].sv_pane_id();
+        let Some((a, b)) = self.tour_sv_pair.filter(|&(a, _)| a == origin) else { return };
+        self.tour_sv_pair = None;
+        if let Some(s) = &self.sv
+            && let [left, right] = s.panes.as_slice()
+            && self.panes[*left].sv_pane_id() == a
+            && self.panes[*right].sv_pane_id() == b
+        {
+            self.close(*right);
+        }
+    }
+
+    fn update_sv(&mut self, ctx: &egui::Context) {
+        use std::{collections::BTreeMap, sync::mpsc::TryRecvError};
+        let finished = self.sv_job.as_ref().map(|job| job.try_recv());
+        if matches!(finished, Some(Ok(_) | Err(TryRecvError::Disconnected))) {
+            self.sv_job = None;
+        }
+        let Some(settings) = &self.sv else { return };
+        let mut sources = BTreeMap::new();
+        for &p in &settings.panes {
+            for source in self.panes[p].sv_sources() {
+                *sources.entry(source.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let required = settings.panes.len();
+        if required == 2 {
+            let height = settings.panes.iter().filter_map(|&p| self.panes[p].sv_layout_height()).reduce(f32::min);
+            for &p in &settings.panes {
+                self.panes[p].sv_view.shared_height = height;
+            }
+        }
+        let inputs: Vec<_> = settings.panes.iter().flat_map(|&p| self.panes[p].sv_inputs())
+            .filter(|input| settings.variant.is_some() || sources.get(&input.stamp.source) == Some(&required))
+            .collect();
+        let key = sv::RequestKey {
+            tracks: inputs.iter().map(|i| i.stamp.clone()).collect(),
+            background: settings.background, variant: settings.variant.clone(),
+        };
+        let expected = sources.values().filter(|&&n| n == required).count() * required;
+        let partial = key.tracks.len() < expected;
+        if self.sv_observed.as_ref().is_none_or(|(last, _)| *last != key) {
+            self.sv_observed = Some((key.clone(), std::time::Instant::now()));
+        }
+        let delay = std::time::Duration::from_millis(45)
+            .saturating_sub(self.sv_observed.as_ref().unwrap().1.elapsed());
+        if self.sv_applied.as_ref() != Some(&key) {
+            for &p in &settings.panes { self.panes[p].clear_sv_draws(); }
+            self.sv_applied = None;
+            if let Some(Ok(result)) = finished
+                && result.key == key
+            {
+                let shared = result.draws.iter().any(|d| d.rows.shared > 0);
+                for draw in result.draws {
+                    if let Some(pane) = self.panes.iter_mut().find(|p| p.sv_pane_id() == draw.stamp.pane) {
+                        pane.install_sv_draw(draw);
+                    }
+                }
+                self.sv_applied = Some(key.clone());
+                self.sv_status = if partial { "Partial read data" } else if !shared && required > 1 { "No shared molecules in view" } else { "" }.into();
+            } else if key.tracks.is_empty() {
+                self.sv_status = if expected == 0 { "No matching alignment track" }
+                    else if settings.panes.iter().any(|&p| self.panes[p].sv_loading()) { "Loading reads…" }
+                    else { "Read-level data unavailable · zoom in" }.into();
+            } else {
+                self.sv_status = if partial { "Partial read data · arranging rows…" } else { "Arranging linked rows…" }.into();
+                if self.sv_job.is_none() {
+                    if delay.is_zero() {
+                        self.sv_job = Some(sv::start(ctx.clone(), key, inputs));
+                    } else {
+                        ctx.request_repaint_after(delay);
+                    }
+                }
+            }
+        }
+        if settings.panes.contains(&self.active) {
+            let stack = self.panes[self.active].sv_stack();
+            let scroll: Vec<_> = self.panes[self.active].sv_scroll().map(|(p, y, max)| (p.to_owned(), y, max)).collect();
+            for &p in &settings.panes {
+                self.panes[p].set_sv_stack(stack);
+            }
+            for (file, y, max) in scroll {
+                let common_max = settings.panes.iter().filter_map(|&p| {
+                    self.panes[p].sv_scroll().find(|(path, _, _)| *path == file).map(|(_, _, max)| max)
+                }).fold(max, f32::min);
+                for &p in &settings.panes {
+                    self.panes[p].set_sv_scroll(&file, y.min(common_max));
+                }
+            }
+        }
     }
 
     /// The window's state for attached agents: every pane, which is active, whether linked.
@@ -584,9 +823,14 @@ impl eframe::App for Shell {
         egui::Panel::top("toolbar").frame(crate::theme::toolbar_frame(&ctx)).show(ui, |ui| {
             // Split is in the pane's toolbar; the pane controls get their own line only when
             // there is more than one pane.
-            if n > 1 {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.linked, "Link panes").on_hover_text("Scroll and zoom every pane together, keeping their offsets");
+            if n > 1 || self.sv.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if n > 1 {
+                        ui.add_enabled_ui(self.sv.is_none(), |ui| {
+                            ui.checkbox(&mut self.linked, "Link panes").on_hover_text("Scroll and zoom every pane together, keeping their offsets");
+                        });
+                    }
+                    self.sv_controls(ui);
                     ui.label(egui::RichText::new(format!("pane {} of {n} (click a pane to make it active)", self.active + 1)).weak());
                 });
             }
@@ -597,8 +841,14 @@ impl eframe::App for Shell {
             self.split(&ctx, None);
         }
         self.sync(&ctx);
+        self.update_sv(&ctx);
         for p in &mut self.panes {
             p.windows(&ctx);
+        }
+
+        if let Some(p) = self.panes.iter_mut().position(|p| std::mem::take(&mut p.sv_view.finish_tour_stop)) {
+            self.finish_tour_sv_stop(p);
+            ctx.request_repaint();
         }
 
         let n = self.panes.len();
@@ -609,6 +859,10 @@ impl eframe::App for Shell {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(fill)).show(ui, |ui| {
             if n == 1 {
                 self.panes[0].body(ui);
+                if let Some(selection) = self.panes[0].sv_view.selection.take() {
+                    self.sv_selection = selection;
+                }
+                sv::paint(ui, &self.panes[0].sv_view.visible, &[], self.sv_selection.as_ref());
                 return;
             }
             ui.columns(n, |cols| {
@@ -619,7 +873,8 @@ impl eframe::App for Shell {
                         ui.add_space(PANE_LABEL_INSET);
                         let label = pane.locus_label().unwrap_or_else(|| "loading…".to_owned());
                         let text = egui::RichText::new(label).monospace();
-                        ui.label(if i == self.active { text.strong() } else { text.weak() });
+                        let label = egui::Label::new(if i == self.active { text.strong() } else { text.weak() });
+                        ui.add(if pane.sv_view.coordinated { label.truncate() } else { label });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(PANE_LABEL_INSET);
                             if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
@@ -637,6 +892,16 @@ impl eframe::App for Shell {
                     }
                 }
             });
+            for pane in &mut self.panes {
+                if let Some(selection) = pane.sv_view.selection.take() {
+                    self.sv_selection = selection;
+                }
+            }
+            if let Some(settings) = &self.sv {
+                let left = &self.panes[settings.panes[0]].sv_view.visible;
+                let right = settings.panes.get(1).map_or(&[][..], |&p| self.panes[p].sv_view.visible.as_slice());
+                sv::paint(ui, left, right, self.sv_selection.as_ref());
+            }
         });
         // Popups (context menus, combo boxes) take presses outside the pane they belong to.
         if let Some(i) = clicked
@@ -669,6 +934,12 @@ impl eframe::App for Shell {
         if let Some(r) = self.panes[self.active].split_request.take() {
             self.split_to(&ctx, r);
         }
+        for p in 0..self.panes.len() {
+            if self.panes[p].sv_view.request.is_some() {
+                self.open_sv_request(&ctx, p);
+                break;
+            }
+        }
         self.follow();
 
         if self.attach.is_some() {
@@ -695,7 +966,9 @@ impl eframe::App for Shell {
                 }
             }
         }
-        let others_ready = self.panes.iter().skip(1).all(App::is_ready);
+        let sv_ready = self.sv.is_none() || self.sv_applied.is_some()
+            || matches!(self.sv_status.as_str(), "No matching alignment track" | "Read-level data unavailable · zoom in");
+        let others_ready = self.panes.iter().skip(1).all(App::is_ready) && sv_ready;
         self.panes[0].automate_frame(&ctx, frame, others_ready);
     }
 }
@@ -722,6 +995,136 @@ mod tests {
     fn test_bam() -> Option<PathBuf> {
         let bam = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/hg002-revio/HG002.revio.slices.bam");
         bam.exists().then_some(bam)
+    }
+
+    #[test]
+    fn demo_sv_stop_reuses_its_partner_and_preserves_an_existing_pane() {
+        let bam = test_bam().expect("checked-in alignment fixture");
+        let ctx = egui::Context::default();
+        let mut shell = Shell::with_pane(&ctx, Args { bams: vec![bam], ..Default::default() }, true, None).unwrap();
+        shell.split(&ctx, Some("chr20:58888000-58889000".into()));
+        let other = shell.panes[1].sv_pane_id();
+        shell.panes[0].open_demo_sv();
+        shell.open_sv_request(&ctx, 0);
+        let partner = shell.panes[1].sv_pane_id();
+        assert_eq!(shell.panes.len(), 3);
+        assert_eq!(shell.panes[0].going_to(), Some("chr20:31170328-31171327"));
+        assert_eq!(shell.panes[1].going_to(), Some("chr20:31177130-31178129"));
+        let settings = shell.sv.as_ref().unwrap();
+        assert_eq!(settings.panes, [0, 1]);
+        assert_eq!(settings.variant.as_ref().unwrap().site.unwrap().len, 6802);
+        shell.panes[0].open_demo_sv();
+        shell.open_sv_request(&ctx, 0);
+        assert_eq!(shell.panes.len(), 3);
+        assert_eq!(shell.panes[1].sv_pane_id(), partner);
+        shell.finish_tour_sv_stop(0);
+        assert!(shell.sv.is_none() && shell.linked);
+        assert_eq!(shell.panes.len(), 2);
+        assert_eq!(shell.panes[1].sv_pane_id(), other);
+    }
+
+    #[test]
+    fn sv_restores_normal_rows_and_prior_link_without_reloading() {
+        let bam = test_bam().expect("checked-in alignment fixture");
+        let ctx = egui::Context::default();
+        let mut shell = Shell::with_pane(&ctx, Args { bams: vec![bam], locus: Some("chr20:31170328-31171327".into()), ..Default::default() }, true, None).unwrap();
+        shell.split(&ctx, Some("chr20:31177130-31178129".into()));
+        shell.set_active(0);
+        let draw = |shell: &mut Shell, width, events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0))), events, ..Default::default() }, |ui| {
+                shell.update_sv(&ctx);
+                for pane in &mut shell.panes { pane.windows(&ctx); }
+                ui.columns(2, |cols| {
+                    for (pane, col) in shell.panes.iter_mut().zip(cols) {
+                        pane.body(col);
+                    }
+                });
+            }).textures_delta.clear();
+        };
+        let render = |shell: &mut Shell, width| draw(shell, width, Vec::new());
+        let wait_for = |shell: &mut Shell, predicate: fn(&Shell) -> bool| {
+            let timeout = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !predicate(shell) {
+                assert!(std::time::Instant::now() < timeout, "timed out: {} ({:?})", shell.sv_status, shell.panes.iter().map(|p| (p.locus_label(), p.going_to(), p.is_ready(), p.sv_inputs().count())).collect::<Vec<_>>());
+                render(shell, 1200.0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_for(&mut shell, |s| s.panes.iter().all(App::is_ready));
+        let initial: Vec<_> = shell.panes.iter().flat_map(App::sv_inputs).collect();
+        let base: Vec<_> = initial.iter().map(|i| i.stamp.clone()).collect();
+        assert_eq!(base.len(), 2);
+        shell.set_sv(Some(sv::Settings { panes: vec![0, 1], ..Default::default() }));
+        wait_for(&mut shell, |s| s.sv_applied.is_some());
+        let visible = |s: &Shell| s.panes.iter().map(|p| p.sv_view.visible.len()).sum::<usize>();
+        assert!(visible(&shell) > 0);
+        let idle_key = shell.sv_applied.clone();
+        render(&mut shell, 1200.0);
+        assert!(shell.sv_job.is_none() && shell.sv_applied == idle_key);
+        let matching_rows = |shell: &Shell| {
+            let left = &shell.panes[0].sv_view.visible;
+            let right = &shell.panes[1].sv_view.visible;
+            left.iter().filter(|v| v.relationship.is_some()).filter_map(|a| {
+                right.iter().find(|b| b.key == a.key && b.row == a.row)
+                    .map(|b| (a.bounds.center(), b.bounds.center()))
+            }).collect::<Vec<_>>()
+        };
+        let rows = matching_rows(&shell);
+        assert!(rows.len() >= 11);
+        assert!(rows.iter().all(|(a, b)| (a.y - b.y).abs() <= 0.75));
+        draw(&mut shell, 1200.0, vec![egui::Event::PointerMoved(rows[0].0)]);
+        assert!(shell.panes[0].sv_view.visible.iter().any(|v| v.hovered && v.relationship.is_some()));
+        shell.panes[0].set_sv_scroll(&base[0].source, 36.0);
+        render(&mut shell, 1200.0);
+        let scrolled = matching_rows(&shell);
+        assert!(!scrolled.is_empty() && scrolled[0].0.y < rows[3].0.y);
+        assert!(scrolled.iter().all(|(a, b)| (a.y - b.y).abs() <= 0.75));
+        render(&mut shell, 1250.0);
+        let resized = matching_rows(&shell);
+        assert!(!resized.is_empty() && resized[0].1.x > scrolled[0].1.x);
+        assert!(resized.iter().all(|(a, b)| (a.y - b.y).abs() <= 0.75));
+        render(&mut shell, 1200.0);
+        shell.sv.as_mut().unwrap().background = ggv_layout::sv::Background::Hide;
+        wait_for(&mut shell, |s| s.sv_applied.as_ref().is_some_and(|k| k.background == ggv_layout::sv::Background::Hide));
+        let after: Vec<_> = shell.panes.iter().flat_map(App::sv_inputs).collect();
+        assert_eq!(after.iter().map(|i| i.stamp.clone()).collect::<Vec<_>>(), base, "background did not reload alignments");
+        for (before, after) in initial.iter().zip(&after) {
+            assert!(std::sync::Arc::ptr_eq(&before.coverage, &after.coverage));
+        }
+        let late_inputs: Vec<_> = shell.panes.iter().flat_map(App::sv_inputs).collect();
+        let job = sv::start(ctx.clone(), idle_key.unwrap(), late_inputs);
+        let late = job.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        shell.set_sv(None);
+        assert!(shell.sv.is_none() && shell.linked && visible(&shell) == 0);
+        assert_eq!(shell.panes.iter().flat_map(App::sv_inputs).map(|i| i.stamp).collect::<Vec<_>>(), base);
+        // A newly created pane at the same locus and with the same files cannot accept the
+        // old pane's result. The track ID, pane ID and data generation all travel with it.
+        shell.close(1);
+        shell.set_active(0);
+        shell.split(&ctx, Some("chr20:31177130-31178129".into()));
+        wait_for(&mut shell, |s| s.panes.iter().all(App::is_ready));
+        shell.set_active(0);
+        shell.set_sv(Some(sv::Settings { panes: vec![0, 1], ..Default::default() }));
+        wait_for(&mut shell, |s| s.sv_applied.is_some());
+        let mut stale = late.draws.into_iter();
+        let mut wrong_file = stale.next().unwrap();
+        wrong_file.stamp.source = PathBuf::from("a-different-source.bam");
+        assert!(!shell.panes[0].install_sv_draw(wrong_file));
+        assert!(!shell.panes[1].install_sv_draw(stale.next().unwrap()));
+        let (contig, center, ppb) = shell.panes[0].view_state().unwrap();
+        let (other_contig, other_center, other_ppb) = shell.panes[1].view_state().unwrap();
+        let width_ratio = shell.panes[1].sv_viewport_width() / shell.panes[0].sv_viewport_width();
+        shell.follow();
+        shell.panes[0].follow(&contig, center + 40.0, ppb * 1.15);
+        shell.follow();
+        let (c, x, zoom) = shell.panes[1].view_state().unwrap();
+        assert_eq!(c, other_contig);
+        assert!((x - other_center - 40.0 * width_ratio).abs() < 0.001);
+        assert!((zoom / other_ppb - 1.15).abs() < 0.001);
+        render(&mut shell, 1200.0);
+        wait_for(&mut shell, |s| s.sv_applied.is_some());
+        let moved = matching_rows(&shell);
+        assert!(!moved.is_empty() && moved.iter().all(|(a, b)| (a.y - b.y).abs() <= 0.75));
     }
 
     /// An IGV link opens a BAM at a URL with its index at another, goes to its locus, says
