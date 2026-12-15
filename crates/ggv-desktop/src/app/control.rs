@@ -468,7 +468,7 @@ impl App {
                 let Some((rl, cur)) = t.row_layout(style).zip(t.current.as_ref()) else {
                     return json!({"track": i + 1, "file": t.loader.bam_path.display().to_string(), "rows": null, "note": "no reads loaded here (zoom in)"});
                 };
-                let shown_h = (t.view_h - crate::tracks::READS_TOP).max(0.0);
+                let shown_h = crate::tracks::reads_height(t.view_h);
                 let first = (t.scroll_y / rl.pitch).floor() as usize;
                 let last = (((t.scroll_y + shown_h) / rl.pitch).ceil() as usize).min(rl.rows);
                 let groups: Vec<Value> = cur.packed.groups.iter().map(|g| json!({"label": g.label, "first_row": g.first_row + 1})).collect();
@@ -1455,6 +1455,90 @@ mod tests {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, super::super::TRACKS_TOP + h))
     }
 
+    #[test]
+    fn data_columns_keep_the_same_base_after_pan_zoom_and_resize() {
+        use super::super::Layout;
+        let ctx = egui::Context::default();
+        let data = data_dir();
+        let mut app = App::new(&ctx, super::super::Args {
+            bams: vec![data.join("HG002.revio.slices.bam")],
+            vcfs: vec![data.join("HG002.revio.pbsv.vcf.gz")],
+            reference: Some(data.join("GRCh38.chr20.slices.fa.gz")),
+            locus: Some("chr20:31170770-31170880".into()),
+            ..Default::default()
+        }).unwrap();
+        let frame = |app: &mut App, width, events| {
+            ui_frame(&ctx, width, events, |ui| app.canvas(ui));
+        };
+        let base = 31_170_827_u64;
+        frame(&mut app, 950.0, vec![]);
+        settle_all(&mut app, |a| a.shown_variants(0).is_some());
+        for width in [950.0, 670.0, 810.0] {
+            app.center += 1.5;
+            app.zoom_at(1.09, app.width / 2.0);
+            frame(&mut app, width, vec![]);
+            let data = Layout::data_rect(App::split_overview(app.canvas_rect).1);
+            let layout = app.layout(data);
+            let section = layout.variants[0];
+            assert_eq!(section.x_range(), data.x_range());
+            assert_eq!(layout.sections[0].x_range(), data.x_range());
+            let (vs, _) = app.visible();
+            let x = app.x_of(data, vs, base as f64 + 0.5);
+            let ruler = egui::pos2(x, data.top() + 12.0);
+            app.highlight = None;
+            frame(&mut app, width, vec![egui::Event::PointerMoved(ruler)]);
+            frame(&mut app, width, vec![button(ruler, true)]);
+            frame(&mut app, width, vec![button(ruler, false)]);
+            assert_eq!(app.highlight, Some((app.contig, base)));
+            let _ = ui_frame(&ctx, width, vec![], |ui| app.evidence_panel(ui));
+            settle_all(&mut app, |a| a.tracks[0].evidence.as_ref().is_some_and(|e| e.pos == base && e.stats.is_some()));
+            let cur = app.shown_variants(0).unwrap();
+            let index = cur.variants.iter().position(|v| v.id == "pbsv.DEL.567").unwrap();
+            let y = section.top() + crate::variants::SITE_TOP + (f32::from(cur.rows[index]) + 0.5) * crate::variants::SITE_PITCH;
+            let allele = egui::pos2(x, y);
+            assert_eq!(app.variant_at(0, section, allele, vs).unwrap().shown().0, base);
+            frame(&mut app, width, vec![egui::Event::PointerMoved(allele)]);
+            frame(&mut app, width, vec![button(allele, true)]);
+            frame(&mut app, width, vec![button(allele, false)]);
+            assert_eq!(app.variant_popup.take().unwrap().var.id, "pbsv.DEL.567");
+        }
+    }
+
+    #[test]
+    fn dragging_the_margin_reorders_tracks_without_panning_or_selecting() {
+        use super::super::{Layout, arrange::Kind};
+        let ctx = egui::Context::default();
+        let mut app = gnas_with_reads(&ctx, &["HG002.revio.deepvariant.phased.vcf.gz"]);
+        let frame = |app: &mut App, events| {
+            ui_frame(&ctx, 800.0, events, |ui| app.canvas(ui));
+        };
+        frame(&mut app, vec![]);
+        app.attach_goto("chr20:58888000-58889000").unwrap();
+        frame(&mut app, vec![]);
+        let data = Layout::data_rect(App::split_overview(app.canvas_rect).1);
+        let layout = app.layout(data);
+        let from = egui::pos2(data.left() - 54.0, layout.order.last().unwrap().1.top() + 10.0);
+        let to = egui::pos2(from.x, layout.order[0].1.top() + 6.0);
+        let before = app.view_state();
+        let original_order: Vec<_> = layout.order.iter().map(|(key, _)| key.clone()).collect();
+        frame(&mut app, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut app, vec![button(from, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        frame(&mut app, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut app, vec![button(to, false)]);
+        let order = app.arrangement.ordered(&app.track_keys());
+        assert_eq!(order[0], *original_order.last().unwrap());
+        assert_eq!(order[1..], original_order[..original_order.len() - 1]);
+        assert!(order.iter().any(|key| key.0 == Kind::Alignments));
+        assert_eq!(app.view_state(), before);
+        assert!(app.selection.is_none());
+        frame(&mut app, vec![egui::Event::Key {
+            key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        }]);
+        assert!(app.center > before.unwrap().1, "the track margin kept the navigation keys: focus={:?}, active={}, drag={:?}",
+            ctx.memory(|m| m.focused()), app.is_active, app.arranging);
+    }
+
     /// A collapsed track keeps only its header: its room goes to the reads, its bottom edge
     /// isn't a handle, a drag above it doesn't resize it, and it stays collapsed through a
     /// saved session. Opened again, it is back to the height it had.
@@ -1934,12 +2018,17 @@ mod tests {
         assert_eq!(rs.shown().0, 1);
         assert!(rs.shown().1 < rs.rows);
         assert!(rs.bar().right() <= section.right() && rs.thumb().top() >= rs.bar().top());
-        assert!(app.rows_under(&layout, egui::pos2(500.0, section.top() + crate::tracks::COVERAGE_TOP + 20.0)).is_none(), "coverage zooms");
+        let coverage = crate::tracks::coverage_rect(section);
+        let point = coverage.center();
+        assert_eq!(crate::tracks::reads_rect(section).bottom(), coverage.top());
+        assert_eq!(coverage.bottom(), section.bottom());
+        assert!(app.rows_under(&layout, point).is_none(), "coverage zooms");
         assert!(app.rows_under(&layout, egui::pos2(500.0, 10.0)).is_none(), "the ruler zooms");
         app.scroll_rows(hit, 120.0);
         let rs = app.row_scroll(hit, section).unwrap();
         assert_eq!(rs.shown().0, 11);
         assert!(rs.thumb().top() > rs.bar().top());
+        assert!(app.read_at(0, section, point, app.visible().0).is_none(), "coverage stays outside read hit testing as the reads scroll");
         // A window tall enough for every read: nothing scrolls, the wheel zooms.
         let tall = app.arrange(window(2000.0));
         assert!(app.rows_under(&tall, egui::pos2(500.0, tall.sections[0].top() + crate::tracks::READS_TOP + 20.0)).is_none());

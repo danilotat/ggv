@@ -205,6 +205,7 @@ mod tests {
             mismatches: alts.iter().map(|&(pos, base)| Mismatch { pos, base, quality: 30 }).collect(),
             soft_clip_left: 0,
             soft_clip_right: 0,
+            terminal_soft_clips: [false; 2],
             clip_mismatches: vec![],
             haplotype: None,
             read_group: None,

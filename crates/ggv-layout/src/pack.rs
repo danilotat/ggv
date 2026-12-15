@@ -197,14 +197,7 @@ pub fn pack_indices(reads: &[AlignedRead], mut order: Vec<usize>, opts: &PackOpt
     order.sort_by_key(|&i| extent(&reads[i], opts.clips));
 
     let phasing = (opts.group == GroupBy::Alleles).then(|| crate::phase::phase(reads, &order));
-    let key_of = |i: usize| match &phasing {
-        Some(p) => GroupKey::Phase(match p.hap[i] {
-            Some(true) => 0,
-            Some(false) => 1,
-            None => 2,
-        }),
-        None => group_key(&reads[i], opts.group),
-    };
+    let key_of = |i| group_for_read(reads, i, opts.group, phasing.as_ref());
     // With linking, whole split reads go to their primary's group; with pairs, whole pairs
     // to their leftmost mate's.
     let linked = (opts.link || opts.pairs).then(|| units(reads, &order, opts.link, opts.pairs));
@@ -291,7 +284,7 @@ fn first_fit(reads: &[AlignedRead], members: &[usize], max_rows: usize, min_gap:
 
 /// Group order: strand +/−; haplotype 1, 2, …, then untagged; read groups by name, then none.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GroupKey {
+pub(crate) enum GroupKey {
     All,
     Strand(bool),
     /// `(missing, value)`: the flag sorts untagged reads after every tagged group.
@@ -335,6 +328,17 @@ impl GroupKey {
             Self::Phase(1) => "allele phase B".into(),
             Self::Phase(_) => "no informative site".into(),
         }
+    }
+}
+
+pub(crate) fn group_for_read(reads: &[AlignedRead], i: usize, by: GroupBy, phasing: Option<&crate::phase::Phasing>) -> GroupKey {
+    match phasing {
+        Some(p) => GroupKey::Phase(match p.hap[i] {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }),
+        None => group_key(&reads[i], by),
     }
 }
 
@@ -390,22 +394,29 @@ fn base_rank(r: &AlignedRead, pos: u64) -> (u8, u8) {
     (2, 0)
 }
 
+pub(crate) fn read_sort_key(r: &AlignedRead, pos: u64, by: SortBy) -> (u8, i64, i64) {
+    if !(r.start <= pos && pos < r.end) {
+        return (1, 0, 0);
+    }
+    match by {
+        SortBy::Base => {
+            let (a, b) = base_rank(r, pos);
+            (0, i64::from(a), i64::from(b))
+        }
+        SortBy::Strand => (0, i64::from(r.reverse), 0),
+        SortBy::MappingQuality => (0, -i64::from(r.mapq), 0),
+        SortBy::Start => (0, r.start as i64, 0),
+        SortBy::InsertSize => (0, -i64::from(r.template_length.unsigned_abs().min(i32::MAX as u32) as i32), 0),
+    }
+}
+
 fn sort_rows(reads: &[AlignedRead], rows: &mut [Vec<usize>], pos: u64, by: SortBy) {
     // Rows without a read over `pos` go last, in their packed order (the sort is stable).
     let key = |row: &Vec<usize>| -> (u8, i64, i64) {
         let Some(r) = row.iter().map(|&i| &reads[i]).find(|r| r.start <= pos && pos < r.end) else {
             return (1, 0, 0);
         };
-        match by {
-            SortBy::Base => {
-                let (a, b) = base_rank(r, pos);
-                (0, i64::from(a), i64::from(b))
-            }
-            SortBy::Strand => (0, i64::from(r.reverse), 0),
-            SortBy::MappingQuality => (0, -i64::from(r.mapq), 0),
-            SortBy::Start => (0, r.start as i64, 0),
-            SortBy::InsertSize => (0, -i64::from(r.template_length.unsigned_abs().min(i32::MAX as u32) as i32), 0),
-        }
+        read_sort_key(r, pos, by)
     };
     rows.sort_by_cached_key(key);
 }
@@ -430,6 +441,7 @@ mod tests {
             mismatches: vec![],
             soft_clip_left: 0,
             soft_clip_right: 0,
+            terminal_soft_clips: [false; 2],
             clip_mismatches: vec![],
             haplotype: None,
             read_group: None,

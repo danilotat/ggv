@@ -14,7 +14,7 @@ struct Uniforms {
     cov_scale: f32,       // coverage: points per depth unit (autoscaling without rebuilding)
     cov_bottom: f32,      // coverage: the baseline, in points
     offset_frac: f32,     // the fraction of a base, in [0, 1)
-    _pad: f32,
+    scroll_bottom: f32,   // scrolled instances stop before the coverage footer
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -43,7 +43,7 @@ const FLAG_SCROLL: u32 = 1u;   // moves with the read rows' vertical scroll
 const FLAG_GAP: u32 = 8u;      // leave a 1 px gap on the right when wide (coverage columns)
 const FLAG_MARKER: u32 = 16u;  // a 2 px marker centred on x0 (insertions)
 const FLAG_MIN3: u32 = 32u;    // at least 3 px wide, centred (variants)
-const FLAG_COV: u32 = 64u;     // y is in depth units above cov_bottom, scaled by cov_scale
+const FLAG_COV: u32 = 64u;     // y is signed depth relative to the baseline, scaled by cov_scale
 const FLAG_ROUND: u32 = 128u;  // rounded corners with anti-aliased edges (sites, reference bases)
 const RADIUS: f32 = 2.5;
 const TIP: f32 = 4.0;
@@ -101,8 +101,8 @@ fn vs_main(v: VsIn) -> VsOut {
     var y0 = v.y.x;
     var y1 = v.y.y;
     if ((v.flags & FLAG_COV) != 0u) {
-        y0 = u.cov_bottom - (u.cov_bottom - y0) * u.cov_scale;
-        y1 = u.cov_bottom - (u.cov_bottom - y1) * u.cov_scale;
+        y0 = u.cov_bottom + y0 * u.cov_scale;
+        y1 = u.cov_bottom + y1 * u.cov_scale;
     }
     let scrolls = (v.flags & FLAG_SCROLL) != 0u;
     if (scrolls) {
@@ -117,7 +117,7 @@ fn vs_main(v: VsIn) -> VsOut {
     let px = clamp(mix(x0, x1, cx), -16.0, u.size.x + 16.0);
     let py = mix(y0, y1, cy);
     if (scrolls) {
-        out.clip_y = py - u.scroll_top;
+        out.clip_y = min(py - u.scroll_top, u.scroll_bottom - py);
     }
 
     out.pos = vec4<f32>(px / u.size.x * 2.0 - 1.0, 1.0 - py / u.size.y * 2.0, 0.0, 1.0);

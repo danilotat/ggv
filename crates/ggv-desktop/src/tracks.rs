@@ -10,10 +10,34 @@ use crate::gpu::{
 /// Vertical layout of one track's section, in points from the section's top. Each track is
 /// drawn into its own rect, so these don't depend on how many tracks are stacked above.
 pub const HEADER_H: f32 = 22.0;
-pub const COVERAGE_TOP: f32 = HEADER_H;
 pub const COVERAGE_H: f32 = 56.0;
-pub const SEPARATOR_Y: f32 = COVERAGE_TOP + COVERAGE_H + 2.0;
-pub const READS_TOP: f32 = SEPARATOR_Y + 4.0;
+pub const READS_TOP: f32 = HEADER_H + 5.0;
+/// Vertical space apart from the rows in a full-height alignment track.
+pub const ALIGNMENT_CHROME: f32 = READS_TOP + COVERAGE_H;
+pub const COVERAGE_LABEL_H: f32 = 14.0;
+
+/// A track resized below its usual height keeps space for reads before giving room to coverage.
+pub fn coverage_height(section_height: f32) -> f32 {
+    let available = (section_height - READS_TOP - 18.0).clamp(0.0, COVERAGE_H);
+    if available >= COVERAGE_LABEL_H + 8.0 { available } else { 0.0 }
+}
+
+pub fn reads_height(section_height: f32) -> f32 {
+    (section_height - READS_TOP - coverage_height(section_height)).max(0.0)
+}
+
+pub fn reads_rect(section: eframe::egui::Rect) -> eframe::egui::Rect {
+    let mut reads = section;
+    reads.min.y = section.top() + READS_TOP;
+    reads.max.y -= coverage_height(section.height());
+    reads
+}
+
+pub fn coverage_rect(section: eframe::egui::Rect) -> eframe::egui::Rect {
+    let mut coverage = section;
+    coverage.min.y = section.bottom() - coverage_height(section.height());
+    coverage
+}
 
 /// Height of the shared reference row (drawn once, above all tracks).
 pub const REF_H: f32 = 10.0;
@@ -410,6 +434,10 @@ pub fn max_units(coverage: &Coverage, index: &DepthIndex, start: u64, end: u64, 
 
 /// One alignment track: coverage and reads, positioned within the track's own section.
 pub fn build(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style) -> Vec<Instance> {
+    build_sv(view, coverage, packed, style, None)
+}
+
+pub fn build_sv(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style, prominent: Option<&std::collections::HashSet<usize>>) -> Vec<Instance> {
     let mut b = Builder { out: Vec::new(), origin: view.region.start };
     coverage_instances(&mut b, view, coverage, style.coverage_scale, style.detail);
 
@@ -429,7 +457,13 @@ pub fn build(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style
         for (r, row) in packed.rows.iter().enumerate() {
             let y = READS_TOP + r as f32 * rl.pitch;
             for &i in row {
+                let from = b.out.len();
                 read(&mut b, &reads[i], y, rl.row_h, style, sizes.as_ref(), coarse.as_ref());
+                if prominent.is_some_and(|p| !p.contains(&i)) {
+                    for instance in &mut b.out[from..] {
+                        instance.color = (instance.color & 0x00ff_ffff) | ((instance.color >> 24) / 4 << 24);
+                    }
+                }
             }
             // Linked split reads: a thin blue line from each part to the next; pairs: a grey
             // one across the insert, as IGV draws it.
@@ -482,8 +516,8 @@ fn pair_color(r: &AlignedRead, sizes: Option<&InsertSizes>) -> Option<u32> {
 /// Coverage bars in height units above the baseline (`FLAG_COV`): the shader scales them each
 /// frame, so autoscaling to the view never rebuilds anything.
 fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, scale: CoverageScale, detail: Detail) {
-    let bottom = COVERAGE_TOP + COVERAGE_H;
-    let grey = rgba(175, 175, 175, 255);
+    let bottom = 0.0; // vertices store depth relative to the footer baseline
+    let depth_fill = rgba(112, 160, 181, 255);
     let units = |d: f32| depth_units(d, scale);
 
     match coverage {
@@ -495,7 +529,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
                 let p = view.region.start + k as u64 * u64::from(n);
                 let max = bin.iter().map(|c| c.depth).max().unwrap_or(0);
                 if max > 0 {
-                    b.push(p, p + bin.len() as u64, bottom - units(max as f32), bottom, grey, FLAG_COV, ALWAYS);
+                    b.push(p, p + bin.len() as u64, bottom - units(max as f32), bottom, depth_fill, FLAG_COV, ALWAYS);
                 }
                 // Several bases a pixel: only columns with a real single-base variant (see
                 // `snv_column`), not every column a noisy long-read pileup tips over 20%.
@@ -514,7 +548,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
                 if col.mismatch_fraction() >= ALT_THRESHOLD {
                     stack_alleles(b, col, p, bottom, total);
                 } else {
-                    b.push(p, p + 1, bottom - total, bottom, grey, FLAG_GAP | FLAG_COV, ALWAYS);
+                    b.push(p, p + 1, bottom - total, bottom, depth_fill, FLAG_GAP | FLAG_COV, ALWAYS);
                 }
             }
         }
@@ -524,8 +558,8 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
             for (i, bin) in bins.iter().enumerate().filter(|(_, b)| b.max > 0) {
                 let x0 = view.region.start + i as u64 * len / n;
                 let x1 = view.region.start + (i as u64 + 1) * len / n;
-                b.push(x0, x1, bottom - units(bin.max as f32), bottom, rgba(215, 215, 215, 255), FLAG_COV, ALWAYS);
-                b.push(x0, x1, bottom - units(bin.mean as f32), bottom, grey, FLAG_COV, ALWAYS);
+                b.push(x0, x1, bottom - units(bin.max as f32), bottom, rgba(170, 197, 211, 255), FLAG_COV, ALWAYS);
+                b.push(x0, x1, bottom - units(bin.mean as f32), bottom, depth_fill, FLAG_COV, ALWAYS);
             }
         }
         Coverage::Estimated(bins) => {
@@ -540,14 +574,13 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
         }
         Coverage::Unavailable => {}
     }
-    // Where reads were sampled (more start there than are drawn), a bar between the coverage
-    // and the reads, as IGV marks its downsampled stretches. Coverage counts every read.
+    // Sampling marks sit just above the reads. Coverage counts every admitted read.
     for &(s, e) in &view.downsampled {
-        b.push(s.max(view.region.start), e.min(view.region.end), SEPARATOR_Y + 1.0, SEPARATOR_Y + 3.5, DOWNSAMPLED, 0, ALWAYS);
+        b.push(s.max(view.region.start), e.min(view.region.end), HEADER_H + 1.0, READS_TOP - 1.0, DOWNSAMPLED, 0, ALWAYS);
     }
 }
 
-/// The bar under the coverage marking sampled stretches: a mid grey that shows on either theme.
+/// The strip above the reads marking sampled stretches: a mid grey that shows on either theme.
 const DOWNSAMPLED: u32 = 0xff6e_6e6e;
 
 /// Allele segments share the column's height in proportion to their counts (so the log scale
@@ -564,7 +597,7 @@ fn stack_alleles(b: &mut Builder, col: &CoverageColumn, p: u64, bottom: f32, tot
     }
     if col.deletions > 0 {
         let seg = col.deletions as f32 * per_read;
-        b.push(p, p + 1, top - seg, top, rgba(175, 175, 175, 255), FLAG_GAP | FLAG_COV, ALWAYS);
+        b.push(p, p + 1, top - seg, top, rgba(112, 160, 181, 255), FLAG_GAP | FLAG_COV, ALWAYS);
     }
 }
 
@@ -824,6 +857,7 @@ mod tests {
             mismatches: vec![],
             soft_clip_left: 0,
             soft_clip_right: 0,
+            terminal_soft_clips: [false; 2],
             clip_mismatches: vec![],
             haplotype: None,
             read_group: None,

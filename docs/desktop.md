@@ -27,11 +27,16 @@ for a genome downloaded earlier or data recognised as that build, and only when 
 sacCer3 has none. For other genomes, open a UCSC `cytoBand.txt` (optionally `.gz`) with
 **Open** or by dropping it on the window, or keep one beside the reference as `cytoBand.txt` or
 `<reference name>.cytoBand.txt` (`hg38.2bit` → `hg38.cytoBand.txt.gz`). The ruler shows the
-view's width at its right end. In split view each pane has its own strip.
+view's width at its right end. Shading connects the chromosome selection to the ruler below.
+Each split pane has its own overview, ruler, reference row and track margin.
 
-Tracks stack below one shared ruler and reference row and share the locus and zoom. Each has
-its own coverage, read rows and vertical scroll. Add tracks with **Add BAM…** (several at once)
-and close one with the × in its header (or collapse it to the header with −). BAMs may name contigs differently (`chr17` vs `17`);
+Tracks stack below one shared ruler and reference row and share the locus and zoom. Each
+alignment track scrolls its read rows above a fixed coverage lane. The left rail shows the
+track type, the visible read groups and the depth scale. Drag the handle to reorder the whole
+track, including its coverage. Double-click the handle to collapse or expand it. Open several
+BAMs together with **Add BAM…**.
+The × in a track header closes it, and − collapses it to the header.
+BAMs may name contigs differently (`chr17` vs `17`);
 each track maps the view's contig through the same aliases as the CLI, and says so in its
 header when a file lacks the contig.
 
@@ -89,9 +94,10 @@ header when a file lacks the contig.
 - A track's gear (or right-click → **Track settings…**) has **Collapse / Expand track**, **Move
   track up / down** and **Close track**.
 
-**Sessions** (**Session** menu): **Save as…** writes the open files, view, outlined base,
-display options, track names and colors, and every split pane (with whether they are linked) to a small JSON file;
-**Open…** restores one; the window is also saved every 20 seconds while it changes and on exit,
+**Sessions** (**Session** menu). **Save as…** writes the open files, display options, and
+track names and colors to a JSON file. Each pane saves its locus, outlined base and selected
+region. Split sessions also save the link setting.
+**Open…** restores a session. The window is also saved every 20 seconds while it changes and on exit,
 and comes back with **Restore last session** or `ggv-desktop --restore` (`--session FILE` opens a
 saved one). Saving never leaves a half-written file: each save goes to a temporary file that
 replaces the old one only once complete, and the previous version is kept as `<name>.bak`, which
@@ -367,7 +373,7 @@ every shortcut:
 | Step through variants | **< Variant** / **Variant >**, Ctrl+B / Ctrl+F |
 | Pan | Drag on the tracks (horizontal: genome; vertical: read rows), drag the outlined window on the chromosome strip, arrow keys, trackpad sideways scroll |
 | Scroll rows | Drag up/down in a track, or `↑`/`↓`, PageUp/PageDown over it |
-| Arrange tracks | Drag a track's header bar to move it (a blue line shows where it lands); drag the edge between two tracks to give one's height to the other, or into the room below the last track to move the track under it (the tracks further away stay put; a height you set is kept when zooming out hides the reads; the last track's bottom edge stops at the window's bottom), double-click an edge for the automatic height. The − in a header (or a double-click on the header) collapses the track to its header bar, keeping it open but out of the way; + opens it again at the height it had. Heights saved on a bigger screen shrink to fit. Saved with the session |
+| Arrange tracks | Drag its left handle or header to move a track (a blue line shows where it lands); drag the edge between two tracks to give one's height to the other, or into the room below the last track to move the track under it (the tracks further away stay put; a height you set is kept when zooming out hides the reads; the last track's bottom edge stops at the window's bottom), double-click an edge for the automatic height. The − in a header (or a double-click on the header) collapses the track to its header bar, keeping it open but out of the way; + opens it again at the height it had. Heights saved on a bigger screen shrink to fit. Saved with the session |
 | Inspect | Hover a read (name, span, strand, MAPQ, flags, mismatches, the base under the pointer) or a coverage column (depth and allele counts) |
 | Exact counts | Tick **Evidence**, click a base to outline it (again, or Esc, to clear) |
 | Region stats | Shift-drag across the tracks |
@@ -450,6 +456,76 @@ error is showing or a track shows an error in place of its data (a truncated fil
 its reference lacks).
 With split panes, scripted runs print where each pane ended up. They never overwrite the saved
 last session.
+
+## SV View
+
+The built-in demo’s second tour stop opens SV View on both breakpoints of the HG002 deletion.
+
+Open two loci with **Split**, then turn on **SV View** next to **Link panes**. The
+toolbar names the participating panes. Panning moves each by the same fraction
+of its window, zooming applies the same factor, and read rows scroll together.
+Each pane keeps its own chromosome. Closing a participating pane or turning off
+SV View restores ordinary packing and the previous **Link panes** setting.
+
+From an alignment, right-click and choose **Open in SV View**, then pick a mate
+or supplementary alignment. The destinations show strand and MAPQ where
+available. The same action is available in **Read details**. From a variant, click the record and
+choose **Inspect breakpoints** in **Variant details**. Pick an ALT when the record
+offers more than one eligible allele. Deletions, duplications and inversions
+open their two boundaries. A breakend opens the partner named in the ALT.
+Insertions open the local locus and use a second pane when the record supplies
+a source or partner coordinate. Breakends and incomplete breakpoint records
+can show shared relationships with unresolved allele evidence.
+
+Shared rows join a molecule from the same alignment file and read group across
+the current windows. A solid connector denotes a split alignment, dashed
+denotes paired ends, widely dashed denotes the same alignment seen in both
+windows, and a faint dotted line denotes an unresolved relationship. Hover or
+click an alignment to outline its visible partners. In variant inspection,
+the tooltip reports the evidence for the selected allele from that alignment.
+The header counts shared molecules from the current display data, subject to
+ordinary read filters, sampling, and row limits.
+
+**Dim background** is the default. **Show background** gives all eligible reads
+their usual contrast. In exploratory mode, **Hide background** keeps shared
+molecules and candidates such as a large indel or a mate or SA record near the
+other viewport. In variant mode with a classifiable allele, it keeps molecules
+with matching evidence. Coverage and the usual read filters stay the same in
+all three settings. Sessions save the participating panes, background setting
+and selected allele.
+
+### Reproduce the HG002 deletion
+
+From the repository root, open the BAM, reference and VCF together.
+
+```sh
+ggv-desktop tests/data/hg002-revio/HG002.revio.slices.bam \
+  -f tests/data/hg002-revio/GRCh38.chr20.slices.fa.gz \
+  -v tests/data/hg002-revio/HG002.revio.pbsv.vcf.gz \
+  --locus chr20:31170328-31171327 --color haplotype
+```
+
+1. Click the **DEL 6.8 kb** record and confirm the ID is **pbsv.DEL.567**.
+   Choose **Inspect breakpoints**. The two windows are
+   `chr20:31,170,328-31,171,327` and `chr20:31,177,130-31,178,129`
+   in the 1-based inclusive locus box.
+2. Hover an HP 1 alignment with the long deletion. Its tooltip reports
+   **supporting CIGAR event (6802 bp)**. Compare the reference and clipped reads
+   in **Dim background**, then switch to **Hide background**. The coverage
+   tracks stay fixed.
+3. For exploratory inspection, open the two loci with **Split** or
+   `--split chr20:31177130-31178129`, then enable **SV View** from the toolbar.
+
+The offline regression uses those exact windows, excludes flags matching
+`0x704`, includes supplementary records, and uses no MAPQ cutoff, sampling,
+row cap or soft-clip expansion. The raw reference-span intersection has
+22 shared QNAMEs out of 56 across the two windows. Eleven shared names carry
+`6802D` at 0-based position 31,170,827. The shared evidence classifier calls
+ten of the remaining names reference and one clipped.
+
+```sh
+cargo test --locked -p ggv-layout --test sv_view hg002_pbsv_del_567_shared_names_and_allele_support
+```
 
 ## Splicing (RNA-seq)
 

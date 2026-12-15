@@ -81,6 +81,7 @@ pub struct Track {
     pub id: u64,
     pub loader: Loader,
     pub current: Option<Current>,
+    pub sv: Option<crate::sv::Draw>,
     requested: Option<(u64, Span)>,
     /// Requests sent and not yet answered (the worker may skip some), oldest first.
     inflight: Vec<(u64, Span)>,
@@ -119,6 +120,7 @@ impl Track {
             id,
             loader: Loader::spawn(bam, reference, ctx.clone())?,
             current: None,
+            sv: None,
             requested: None,
             inflight: Vec::new(),
             scroll_y: 0.0,
@@ -416,14 +418,23 @@ impl Track {
         )
     }
 
+    pub fn displayed_pack<'a>(&'a self, current: &'a Current) -> &'a ggv_layout::Packed {
+        self.sv.as_ref().map_or(&current.packed, |sv| &sv.rows.packed)
+    }
+
     pub fn row_layout(&self, style: Style) -> Option<tracks::RowLayout> {
-        self.current.as_ref().map(|c| tracks::row_layout(&c.packed, style))
+        let current = self.current.as_ref()?;
+        let mut layout = tracks::row_layout(self.displayed_pack(current), style);
+        if let Some(draw) = &self.sv {
+            layout.rows = draw.rows.scroll_rows;
+        }
+        Some(layout)
     }
 
     /// How far the read rows can scroll in a section of height `section_h`.
     pub fn max_scroll(&self, style: Style, section_h: f32) -> f32 {
         self.row_layout(style)
-            .map_or(0.0, |rl| (rl.content_height() - (section_h - tracks::READS_TOP) + 12.0).max(0.0))
+            .map_or(0.0, |rl| (rl.content_height() - tracks::reads_height(section_h) + 12.0).max(0.0))
     }
 }
 

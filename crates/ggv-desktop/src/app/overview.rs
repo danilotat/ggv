@@ -20,7 +20,7 @@ use ggv_io::cytoband::{Band, Cytobands, Stain};
 use super::App;
 
 /// The strip's height.
-pub(super) const OVERVIEW_H: f32 = 24.0;
+pub(super) const OVERVIEW_H: f32 = 32.0;
 /// The view's window on the bar is never narrower than this (at base-pair zoom it would be a
 /// fraction of a pixel).
 const MIN_WINDOW_W: f32 = 6.0;
@@ -134,7 +134,7 @@ impl App {
         let name = self.contigs.get(self.contig).map_or("", |c| c.name.as_str());
         let label_w = painter.layout_no_wrap(name.to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x;
         let left = (strip.left() + 6.0 + label_w + 8.0).min(strip.right() - 40.0);
-        Rect::from_min_max(Pos2::new(left, strip.center().y - BAR_H / 2.0), Pos2::new((strip.right() - 8.0).max(left + 1.0), strip.center().y + BAR_H / 2.0))
+        Rect::from_min_max(Pos2::new(left, strip.top() + 6.0), Pos2::new((strip.right() - 8.0).max(left + 1.0), strip.top() + 6.0 + BAR_H))
     }
 
     /// The view's window on the bar, at least [`MIN_WINDOW_W`] wide and inside the bar.
@@ -215,14 +215,14 @@ impl App {
         true
     }
 
-    pub(super) fn draw_overview(&mut self, ui: &egui::Ui, response: &egui::Response, strip: Rect) {
+    pub(super) fn draw_overview(&mut self, ui: &egui::Ui, response: &egui::Response, strip: Rect, data: Rect) {
         let bands = self.overview_bands();
         let painter = ui.painter_at(strip);
         let pal = self.pal();
         let theme = if self.style.dark { &crate::theme::DARK } else { &crate::theme::LIGHT };
         let Some(contig) = self.contigs.get(self.contig) else { return };
         let bar = self.overview_bar(&painter, strip);
-        painter.text(Pos2::new(strip.left() + 6.0, strip.center().y), Align2::LEFT_CENTER, &contig.name, FontId::proportional(11.0), pal.muted);
+        painter.text(Pos2::new(strip.left() + 6.0, bar.center().y), Align2::LEFT_CENTER, &contig.name, FontId::proportional(11.0), pal.muted);
 
         let len = self.contig_len().max(1.0);
         let x = |b: u64| bar.left() + (b as f64 / len).clamp(0.0, 1.0) as f32 * bar.width();
@@ -267,6 +267,13 @@ impl App {
         }
 
         let window = self.overview_window(bar);
+        // Link the chromosome selection to the extent of the ruler directly below it.
+        painter.add(egui::Shape::convex_polygon(
+            vec![window.left_bottom(), window.right_bottom(),
+                Pos2::new(data.right(), strip.bottom()), Pos2::new(data.left(), strip.bottom())],
+            theme.accent.gamma_multiply(0.10),
+            Stroke::NONE,
+        ));
         let hot = self.overview.drag.is_some() || response.hover_pos().is_some_and(|p| window.expand2(Vec2::new(3.0, 0.0)).x_range().contains(p.x));
         painter.rect_filled(window, 2.0, theme.accent.gamma_multiply(if hot { 0.3 } else { 0.18 }));
         painter.rect_stroke(window, 2.0, Stroke::new(if hot { 2.0 } else { 1.5 }, theme.accent), egui::StrokeKind::Middle);

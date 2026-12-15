@@ -15,6 +15,7 @@ mod overview;
 mod palette;
 mod tool_window;
 mod tools;
+mod sv_view;
 mod track_settings;
 mod variant_info;
 mod workspace;
@@ -35,7 +36,7 @@ use crate::{
     gpu::{self, InstanceSet, Uniforms},
     track::{Span, Track},
     variants::{self, VariantTrack},
-    tracks::{self, COVERAGE_H, COVERAGE_TOP, HEADER_H, LETTERS_PPB, READS_TOP, REF_H, SEPARATOR_Y, Style},
+    tracks::{self, COVERAGE_LABEL_H, HEADER_H, LETTERS_PPB, READS_TOP, REF_H, Style},
     util::{commas, nice_step},
 };
 
@@ -204,6 +205,7 @@ pub struct SplitRequest {
 }
 
 pub struct App {
+    pub(crate) sv_view: sv_view::Pane,
     tracks: Vec<Track>,
     variants: Vec<VariantTrack>,
     genes: Vec<GeneTrack>,
@@ -538,6 +540,7 @@ impl App {
             track_settings: None,
             look_draft: None,
             read_details: None,
+            sv_view: Default::default(),
             selected_read: args.select_read.clone(),
             variant_popup: None,
             selection: None,
@@ -632,7 +635,9 @@ impl App {
         if args.review && !app.variants.is_empty() {
             app.pending_review = true;
         }
-        app.pending_select = args.select;
+        if args.select.is_some() {
+            app.pending_select = args.select;
+        }
         if let Some(f) = &args.filter {
             if let Some(e) = app.apply_filter_text(f, None) {
                 app.error = Some(format!("--filter: {e}"));
@@ -671,13 +676,10 @@ impl App {
             all_transcripts: self.all_transcripts,
             ..Default::default()
         };
-        if let Some(c) = self.contigs.get(self.contig) {
-            let (vs, ve) = self.visible();
-            s.locus = Some(format!("{}:{}-{}", c.name, vs.max(0.0) as u64 + 1, ve.min(self.contig_len()) as u64));
-            s.highlight = self
-                .highlight
-                .and_then(|(ci, pos)| self.contigs.get(ci).map(|c| format!("{}:{}", c.name, pos + 1)));
-        }
+        let pane = self.pane_view();
+        s.locus = pane.locus;
+        s.highlight = pane.highlight;
+        s.selection = pane.selection;
         s.set_style(self.style);
         s.bookmarks = self.bookmarks.borrow().clone();
         s.overlays = self.overlays.borrow().clone();
@@ -710,8 +712,9 @@ impl App {
             // The first pane is this one; the window adds the others.
             s.locus = s.panes[0].locus.clone().or(s.locus);
             s.highlight = s.panes[0].highlight.clone();
+            s.selection = s.panes[0].selection.clone();
         }
-        if whole_window || s.panes.len() > 1 {
+        if whole_window || s.panes.len() > 1 || s.sv.is_some() {
             self.pending_panes = Some(s.clone());
         }
         // What was picked in the old workspace names contigs by index: in another genome the
@@ -762,6 +765,7 @@ impl App {
         self.rebind_review();
         self.pending_goto = s.locus.clone().or_else(|| self.contigs.first().map(|c| c.name.clone()));
         self.pending_highlight = s.highlight;
+        self.pending_select = s.selection;
         if !s.bookmarks.is_empty() || !self.bookmarks.borrow().is_empty() {
             *self.bookmarks.borrow_mut() = s.bookmarks;
         }
@@ -2170,7 +2174,10 @@ impl App {
         self.reference = Some((Arc::new(view), set, (OWN, self.generation)));
     }
 
-    fn layout(&self, rect: Rect) -> Layout {
+    fn layout(&self, mut rect: Rect) -> Layout {
+        if let Some(height) = self.sv_view.shared_height {
+            rect.max.y = rect.bottom().min(rect.top() + height);
+        }
         // In the order and at the sizes the person chose (see `arrange`).
         self.arrange(rect)
     }
@@ -3132,9 +3139,23 @@ impl App {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
-        let (full, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        self.width = full.width().max(1.0);
+        let (full, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let (strip, area) = Self::split_overview(full);
+        let rect = Layout::data_rect(area);
+        let margin = Rect::from_min_max(area.min, Pos2::new(rect.left(), area.bottom()));
+        let rail = Rect::from_min_max(Pos2::new(rect.right(), area.top()), area.max);
+        let previous_width = self.width;
+        self.width = rect.width().max(1.0);
+        self.sv_view.resized = self.sv_view.active && self.width != previous_width;
+        if self.sv_view.resized && self.pending_goto.is_none() {
+            self.ppb *= f64::from(self.width) / f64::from(previous_width);
+        }
+        if self.sv_view.coordinated && self.canvas_rect.height() != full.height() {
+            ui.ctx().request_repaint();
+        }
         self.canvas_rect = full;
+        self.sv_view.visible.clear();
+        self.validate_sv_draws();
         let ppp = ui.ctx().pixels_per_point();
         self.poll_genes();
         self.poll_signals();
@@ -3144,6 +3165,9 @@ impl App {
             && let Some(text) = self.pending_goto.take()
         {
             self.goto(&text);
+            if self.pending_select.is_some() {
+                ui.ctx().request_repaint();
+            }
         }
         if !self.contigs.is_empty()
             && self.pending_goto.is_none()
@@ -3163,11 +3187,21 @@ impl App {
 
         // The chromosome overview on top (its own widget, over the canvas's, so it takes the
         // pointer there); the ruler, reference and tracks in what is left below it.
-        let (strip, rect) = Self::split_overview(full);
-        let strip_response = ui.interact(strip, egui::Id::unique(("overview", self.reference_slot)), Sense::click_and_drag());
+        let id = egui::Id::unique(("genome-canvas", self.reference_slot));
+        let pointer = Sense::CLICK | Sense::DRAG;
+        let strip_response = ui.interact(strip, id.with("overview"), pointer);
+        let response = ui.interact(rect, id.with("data"), pointer);
+        let margin_response = ui.interact(margin, id.with("track-margin"), pointer);
+        let rail_response = ui.interact(rail, id.with("track-scroll"), pointer);
         self.overview_input(ui, &strip_response, strip);
         let layout = self.layout(rect);
-        self.handle_input(ui, &response, rect, &layout);
+        let margin_input = margin_response.dragged() || margin_response.drag_stopped()
+            || (margin_response.hovered() && !response.dragged() && !response.drag_stopped());
+        if !self.stack_input(ui, &rail_response, &layout)
+            && !(margin_input && self.arrange_input(ui, &margin_response, &layout))
+        {
+            self.handle_input(ui, &response, rect, &layout);
+        }
         if self.contigs.is_empty() {
             return; // the last track was closed
         }
@@ -3184,6 +3218,7 @@ impl App {
             v.scroll_y = v.scroll_y.clamp(0.0, v.max_scroll(section.height()));
         }
         self.update_tracks(ppp);
+        self.validate_sv_draws();
 
         let painter = ui.painter_at(rect);
         let (vs, ve) = self.visible();
@@ -3200,15 +3235,18 @@ impl App {
 
         // One instanced draw per track, each in its own section.
         let scales = self.coverage_scales(vs, ve);
-        for ((t, section), &cov_scale) in self.tracks.iter().zip(&layout.sections).zip(&scales) {
+        for ((t, &section), &cov_scale) in self.tracks.iter().zip(&layout.sections).zip(&scales) {
             let Some(cur) = &t.current else { continue };
-            let section = section.intersect(rect);
-            if section.height() <= 0.0 {
+            let clip = section.intersect(rect);
+            if !clip.is_positive() || section.height() <= HEADER_H {
                 continue;
             }
             let mut uniforms = self.uniforms(section, vs, cur.view.region.start, t.scroll_y, ppp);
-            uniforms.cov_scale = cov_scale;
-            gpu::paint(&painter.with_clip_rect(section), section, t.id, uniforms, cur.instances.clone(), std::mem::take(&mut retire));
+            let coverage = tracks::coverage_rect(section);
+            uniforms.cov_scale = cov_scale * (coverage.height() - COVERAGE_LABEL_H).max(0.0);
+            uniforms.cov_bottom = section.height();
+            uniforms.scroll_bottom = coverage.top() - section.top();
+            gpu::paint(&painter.with_clip_rect(clip), section, t.id, uniforms, t.sv.as_ref().map_or(&cur.instances, |draw| &draw.instances).clone(), std::mem::take(&mut retire));
         }
         for (v, section) in self.variants.iter().zip(&layout.variants) {
             let Some(cur) = &v.current else { continue };
@@ -3235,13 +3273,19 @@ impl App {
         }
         self.retired.extend(retire); // nothing painted this frame: free them next time
 
-        self.draw_overview(ui, &strip_response, strip);
+        self.draw_overview(ui, &strip_response, strip, rect);
+        let margin_hover = margin_response.hover_pos();
+        let margin_painter = ui.painter_at(margin);
+        self.draw_track_margin(&margin_painter, &layout, margin, margin_hover);
+        if margin_hover.is_some_and(|p| layout.header_at(p).is_some()) {
+            margin_response.on_hover_text("Drag to reorder · double-click to collapse or expand");
+        }
         self.draw_shared_overlays(&painter, rect, vs, ve);
-        for (i, section) in layout.sections.iter().enumerate() {
-            if !section.is_positive() {
-                continue; // scrolled out of the track stack
+        for (i, &section) in layout.sections.iter().enumerate() {
+            let clip = section.intersect(rect);
+            if clip.is_positive() {
+                self.draw_track_overlays(&painter.with_clip_rect(clip), &margin_painter, i, section, vs, ve, scales[i]);
             }
-            self.draw_track_overlays(&painter.with_clip_rect(section.intersect(rect)), i, *section, vs, ve, scales.get(i).copied().unwrap_or(1.0));
         }
         for (i, section) in layout.variants.iter().enumerate() {
             if !section.is_positive() {
@@ -3266,13 +3310,14 @@ impl App {
         self.draw_tool_overlays(&painter, rect, &layout, vs, ve);
         self.draw_affordances(&painter, &layout, response.hover_pos());
         self.draw_arranging(&painter, &layout);
-        self.draw_stack_bar(&painter, &layout);
+        self.draw_stack_bar(&ui.painter_at(rail), &layout);
         self.draw_flash(&painter, rect);
+        self.collect_sv_visible(&layout, rect, response.hover_pos());
 
         if response.secondary_clicked()
             && let Some(p) = response.interact_pointer_pos()
         {
-            let base = (vs + f64::from(p.x - rect.left()) / self.ppb).floor().max(0.0) as u64;
+            let base = (self.position_at_x(rect, vs, p.x)).floor().max(0.0) as u64;
             let read = match layout.hit(p.y) {
                 Some(Hit::Track(i)) => self.read_at(i, layout.sections[i], p, vs).cloned(),
                 _ => None,
@@ -3344,17 +3389,9 @@ impl App {
     fn header_title(&self, painter: &egui::Painter, section: Rect, hit: Hit, text: String, right: f32) -> Rect {
         let font = FontId::new(13.5, crate::fonts::medium());
         let color = self.header_ink(hit).text;
-        let room = (right - (section.left() + 4.0)).max(0.0);
-        let mut galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
-        if galley.size().x > room {
-            let mut chars: Vec<char> = text.chars().collect();
-            while galley.size().x > room && !chars.is_empty() {
-                chars.pop();
-                let s: String = chars.iter().collect();
-                galley = painter.layout_no_wrap(format!("{}\u{2026}", s.trim_end()), font.clone(), color);
-            }
-        }
-        let at = Pos2::new(section.left() + 4.0, section.top() + HEADER_H / 2.0 - galley.size().y / 2.0);
+        let room = (right - (section.left() + 8.0)).max(0.0);
+        let galley = context_menu::truncated(painter, &text, font, color, room);
+        let at = Pos2::new(section.left() + 8.0, section.top() + HEADER_H / 2.0 - galley.size().y / 2.0);
         let rect = Rect::from_min_size(at, galley.size());
         painter.galley(at, galley, color);
         rect
@@ -3375,7 +3412,7 @@ impl App {
     /// When a track's rows don't all fit: "rows 1–41 of 377" at the right of its header, before
     /// the grip. Returns where the title must end.
     fn header_rows(&self, painter: &egui::Painter, section: Rect, hit: Hit) -> f32 {
-        let end = Layout::grip(section).left() - 6.0;
+        let end = Layout::gear_button(section).left() - 6.0;
         let Some(rs) = self.row_scroll(hit, section) else { return end };
         let muted = self.header_ink(hit).muted;
         let (a, b) = rs.shown();
@@ -3401,11 +3438,11 @@ impl App {
                 let (reads, _) = cur.view.reads.as_ref()?;
                 // No rows to scroll when none of the loaded reads is on screen.
                 let (vs, ve) = self.visible();
-                if !reads_in_view(reads, &cur.packed, vs, ve) {
+                if !reads_in_view(reads, t.displayed_pack(cur), vs, ve) {
                     return None;
                 }
-                let rl = tracks::row_layout(&cur.packed, cur.style);
-                let area = below(READS_TOP);
+                let rl = t.row_layout(cur.style)?;
+                let area = tracks::reads_rect(section);
                 RowScroll { area, scroll: t.scroll_y, max: (rl.content_height() - area.height() + 12.0).max(0.0), rows: rl.rows, pitch: rl.pitch, noun: "rows" }
             }
             Hit::Genes(i) => {
@@ -3507,7 +3544,7 @@ impl App {
     /// those the ruler has no room for can still be read.
     fn hover_ruler(&self, response: &egui::Response, rect: Rect, pos: Pos2, vs: f64) {
         let Some(c) = self.contigs.get(self.contig) else { return };
-        let at = vs + f64::from(pos.x - rect.left()) / self.ppb;
+        let at = self.position_at_x(rect, vs, pos.x);
         // Within 3 px, so a one-base mark can be hovered.
         let slack = 3.0 / self.ppb;
         let near = |s: u64, e: u64| (s as f64) - slack <= at && at < (e as f64) + slack;
@@ -3529,13 +3566,14 @@ impl App {
         let t = self.tracks.get(i)?;
         let cur = t.current.as_ref()?;
         let (reads, _) = cur.view.reads.as_ref()?;
-        let y = pos.y - section.top() - READS_TOP + t.scroll_y;
-        if y < 0.0 {
+        let reads_rect = tracks::reads_rect(section);
+        if !reads_rect.contains(pos) || pos.y >= reads_rect.bottom() {
             return None;
         }
-        let rl = tracks::row_layout(&cur.packed, cur.style);
-        let row = cur.packed.rows.get((y / rl.pitch) as usize)?;
-        let base = (vs + f64::from(pos.x - section.left()) / self.ppb).floor().max(0.0) as u64;
+        let y = pos.y - reads_rect.top() + t.scroll_y;
+        let rl = tracks::row_layout(t.displayed_pack(cur), cur.style);
+        let row = t.displayed_pack(cur).rows.get((y / rl.pitch) as usize)?;
+        let base = (self.position_at_x(section, vs, pos.x)).floor().max(0.0) as u64;
         // Shown soft clips are part of the read (packing gives them room).
         let ext = |r: &AlignedRead| ggv_layout::extent(r, cur.style.soft_clips);
         let k = row.partition_point(|&i| ext(&reads[i]).1 <= base);
@@ -3556,8 +3594,7 @@ impl App {
             })
             .collect();
         let shared = units.iter().copied().fold(1.0f32, f32::max);
-        let usable = COVERAGE_H - 12.0; // room for the label
-        units.iter().map(|&u| usable / if self.style.shared_scale { shared } else { u }).collect()
+        units.iter().map(|&u| 1.0 / if self.style.shared_scale { shared } else { u }).collect()
     }
 
     fn pal(&self) -> Pal {
@@ -3574,9 +3611,9 @@ impl App {
             min_px: 1.0 / ppp,
             linear_out: 0,
             cov_scale: 1.0,
-            cov_bottom: COVERAGE_TOP + COVERAGE_H,
+            cov_bottom: rect.height(),
             offset_frac: split_offset(vs, origin).1,
-            _pad: 0.0,
+            scroll_bottom: rect.height(),
         }
     }
 
@@ -3630,7 +3667,7 @@ impl App {
         // where the drag started.
         let base_at = |p: Pos2, s: &Self| {
             let (vs, _) = s.visible();
-            (vs + f64::from(p.x - rect.left()) / s.ppb).floor().max(0.0) as u64
+            (s.position_at_x(rect, vs, p.x)).floor().max(0.0) as u64
         };
         // Ctrl-drag measures, from what is loaded (no disk).
         let command = ui.input(|i| i.modifiers.command);
@@ -3701,6 +3738,14 @@ impl App {
         {
             let (vs, _) = self.visible();
             let hit = layout.hit(p.y);
+            if self.sv_view.active {
+                let key = match hit {
+                    Some(Hit::Track(i)) => self.read_at(i, layout.sections[i], p, vs)
+                        .and_then(|r| self.sv_selection(i, r)),
+                    _ => None,
+                };
+                self.sv_view.selection = Some(key);
+            }
             self.selected_read = match hit {
                 Some(Hit::Track(i)) => self.read_at(i, layout.sections[i], p, vs).map(|r| r.name.clone()),
                 _ => None,
@@ -3775,7 +3820,7 @@ impl App {
                 None => self.zoom_at(2.0, p.x - rect.left()),
             }
         }
-        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let pointer = response.hover_pos();
         if response.hovered() {
             let (mut scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
             let x = pointer.map_or(self.width / 2.0, |p| p.x - rect.left());
@@ -3840,7 +3885,7 @@ impl App {
         }
         // Row-scrolling keys act on the track under the pointer (or the first).
         let target = pointer.and_then(|p| layout.section_at(p.y)).unwrap_or(0);
-        let page = layout.sections.get(target).map_or(200.0, |s| s.height() - READS_TOP);
+        let page = layout.sections.get(target).map_or(200.0, |s| tracks::reads_height(s.height()));
         let step = f64::from(self.width) * 0.2 / self.ppb;
         // Alt as the key event reports it (the frame's modifier state can miss it).
         let alt_key = |keys: &[egui::Key]| {
@@ -3893,6 +3938,10 @@ impl App {
 
     fn x_of(&self, rect: Rect, vs: f64, pos: f64) -> f32 {
         rect.left() + ((pos - vs) * self.ppb) as f32
+    }
+
+    fn position_at_x(&self, rect: Rect, vs: f64, x: f32) -> f64 {
+        vs + f64::from(x - rect.left()) / self.ppb
     }
 
     fn draw_shared_overlays(&self, painter: &egui::Painter, rect: Rect, vs: f64, ve: f64) {
@@ -4053,8 +4102,8 @@ impl App {
         }
         let Some(max) = counts.values().copied().max() else { return };
         let base = |p: u64| view.reference.as_ref().and_then(|r| r.get(p.checked_sub(view.region.start)? as usize).copied());
-        let floor = section.top() + COVERAGE_TOP + COVERAGE_H;
-        let clip = painter.with_clip_rect(Rect::from_min_max(Pos2::new(section.left(), section.top() + COVERAGE_TOP + 10.0), Pos2::new(section.right(), floor)).intersect(painter.clip_rect()));
+        let floor = section.bottom();
+        let clip = painter.with_clip_rect(Rect::from_min_max(Pos2::new(section.left(), section.top() + COVERAGE_LABEL_H), section.max).intersect(painter.clip_rect()));
         let font = FontId::monospace(10.0);
         let mut labels: Vec<Rect> = Vec::new();
         for (&(s, e), &n) in &counts {
@@ -4069,7 +4118,7 @@ impl App {
             };
             let weight = (f64::from(n).ln_1p() / f64::from(max).ln_1p()) as f32;
             // The tallest arc and its label stay under the coverage label.
-            let h = 6.0 + (COVERAGE_H - 32.0) * weight;
+            let h = 6.0 + (section.height() - 32.0).max(0.0) * weight;
             let (x1, x2) = (self.x_of(section, vs, s as f64), self.x_of(section, vs, e as f64));
             const STEPS: usize = 32;
             let points: Vec<Pos2> = (0..=STEPS)
@@ -4091,7 +4140,8 @@ impl App {
         }
     }
 
-    fn draw_track_overlays(&self, painter: &egui::Painter, i: usize, section: Rect, vs: f64, ve: f64, cov_scale: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_track_overlays(&self, painter: &egui::Painter, margin: &egui::Painter, i: usize, section: Rect, vs: f64, ve: f64, cov_scale: f32) {
         let t = &self.tracks[i];
         let muted = self.pal().muted;
         let small = FontId::monospace(10.0);
@@ -4102,6 +4152,23 @@ impl App {
         let ink = self.header_ink(Hit::Track(i));
         painter.rect_filled(Rect::from_min_size(Pos2::new(section.left(), top + 1.0), Vec2::new(section.width(), HEADER_H - 1.0)), 0.0, ink.fill);
         let mut header = self.alignment_title(i);
+        if let Some(draw) = &t.sv {
+            let evidence = if draw.rows.supporting_shared > 0 {
+                format!(" · {} support selected allele", draw.rows.supporting_shared)
+            } else {
+                String::new()
+            };
+            header = if self.sv_view.coordinated {
+                format!("{header}  ·  {} of {} shared shown{evidence}", draw.rows.displayed, draw.rows.shared)
+            } else if let Some(n) = draw.rows.supporting_alignments {
+                format!("{header}  ·  {n} supporting alignments shown")
+            } else {
+                format!("{header}  ·  SV evidence unresolved")
+            };
+            if draw.rows.packed.hidden_reads > 0 {
+                header.push_str("  ·  row limit");
+            }
+        }
         if let Some(e) = t.current.as_ref().and_then(|c| c.style.filter.expr) {
             header.push_str(&format!("  ·  filter: {}", crate::expr::text(e)));
         }
@@ -4125,32 +4192,38 @@ impl App {
         let Some(cur) = &t.current else { return };
         let view = &cur.view;
 
-        let cov_label = match &*cur.coverage {
-            Coverage::Unavailable => "Coverage: zoom in (view wider than 5 Mb)".to_owned(),
-            _ => {
-                // The scale's top, as a depth: what the tallest bar means right now.
-                let scale = self.style.coverage_scale;
-                let usable = COVERAGE_H - 12.0;
-                let units = usable / cov_scale;
-                let depth = match scale {
-                    tracks::CoverageScale::Log => units.exp2() - 1.0,
-                    _ => units,
-                };
-                format!(
-                    "Coverage [0-{}]{}{}",
-                    commas(depth.round() as u64),
-                    if scale == tracks::CoverageScale::Log { " log" } else { "" },
-                    if matches!(&*cur.coverage, Coverage::Estimated(_)) { " · estimated from the index (zoom in to count)" } else { "" }
-                )
+        let coverage = tracks::coverage_rect(section);
+        if coverage.is_positive() {
+            let gutter = margin.clip_rect();
+            let rail = Rect::from_min_max(Pos2::new(gutter.left(), coverage.top()), Pos2::new(gutter.right(), coverage.bottom()));
+            margin.hline(rail.x_range(), rail.top() + 0.5, Stroke::new(1.0, self.pal().rule));
+            painter.hline(section.x_range(), coverage.top() + 0.5, Stroke::new(1.0, self.pal().rule));
+            let (label, detail) = match &*cur.coverage {
+                Coverage::Unavailable => ("Coverage unavailable".to_owned(), "Zoom in for depth"),
+                Coverage::Estimated(_) => ("Estimated depth".to_owned(), "From the index"),
+                _ => {
+                    let units = 1.0 / cov_scale;
+                    let depth = match self.style.coverage_scale {
+                        tracks::CoverageScale::Log => units.exp2() - 1.0,
+                        _ => units,
+                    };
+                    (format!("0–{}×", commas(depth.round() as u64)), if self.style.coverage_scale == tracks::CoverageScale::Log { "Log scale" } else { "" })
+                }
+            };
+            let rail_font = FontId::proportional(10.0);
+            let name = if rail.width() >= 54.0 { "Coverage" } else { "Depth" };
+            margin.text(Pos2::new(rail.right() - 8.0, rail.top() + 3.0), Align2::RIGHT_TOP, name, rail_font, muted);
+            let label = context_menu::truncated(margin, &label, small.clone(), self.pal().text, rail.width() - 12.0);
+            margin.galley(Pos2::new(rail.right() - 8.0 - label.size().x, rail.top() + COVERAGE_LABEL_H), label, self.pal().text);
+            if !detail.is_empty() {
+                painter.text(Pos2::new(coverage.left() + 8.0, coverage.top() + 2.0), Align2::LEFT_TOP, detail, small.clone(), muted);
             }
-        };
-        painter.text(Pos2::new(section.left() + 4.0, top + COVERAGE_TOP + 1.0), Align2::LEFT_TOP, cov_label, small.clone(), muted);
-        painter.hline(section.x_range(), top + SEPARATOR_Y, Stroke::new(1.0, self.pal().rule));
-        if self.style.junctions && view.reads.is_some() {
-            self.draw_junctions(painter, section, vs, ve, t, view, cur.style);
+            if self.style.junctions && view.reads.is_some() {
+                self.draw_junctions(painter, coverage, vs, ve, t, view, cur.style);
+            }
         }
 
-        let packed = &cur.packed;
+        let packed = t.displayed_pack(cur);
         let Some((reads, _)) = &view.reads else {
             painter.text(
                 Pos2::new(section.left() + 4.0, top + READS_TOP + 4.0),
@@ -4163,7 +4236,7 @@ impl App {
         };
 
         let rl = tracks::row_layout(packed, cur.style);
-        let reads_rect = Rect::from_min_max(Pos2::new(section.left(), top + READS_TOP), section.max).intersect(painter.clip_rect());
+        let reads_rect = tracks::reads_rect(section).intersect(painter.clip_rect());
         let rp = painter.with_clip_rect(reads_rect);
         // Nothing to draw: say why rather than leave the track blank. Reads loaded around the view
         // (for panning) but none on screen count as none: no group labels or counts for them.
@@ -4171,6 +4244,8 @@ impl App {
         if !in_view {
             let why = if reads.is_empty() {
                 "No reads here".to_owned()
+            } else if t.sv.is_some() && packed.rows.is_empty() {
+                "No reads displayed with these filters and SV background settings".to_owned()
             } else if packed.rows.is_empty() {
                 format!("No reads pass the read filters here ({} hidden)", commas(reads.len() as u64))
             } else {
@@ -4179,36 +4254,32 @@ impl App {
             rp.text(Pos2::new(section.left() + 4.0, top + READS_TOP + 4.0), Align2::LEFT_TOP, why, small.clone(), muted);
         }
 
-        // Group labels, in the gap row above each group.
+        // Keep group labels in the rail, where they cannot obscure mismatches.
+        let rail = Rect::from_min_max(Pos2::new(margin.clip_rect().left(), reads_rect.top()),
+            Pos2::new(section.left(), reads_rect.bottom()));
+        let gp = margin.with_clip_rect(rail);
         for g in packed.groups.iter().filter(|_| in_view) {
             let y = top + READS_TOP + g.first_row as f32 * rl.pitch - t.scroll_y;
-            if g.first_row > 0 {
-                rp.hline(section.x_range(), y - rl.pitch / 2.0, Stroke::new(1.0, self.pal().rule_strong));
+            let group_end = y + g.rows as f32 * rl.pitch;
+            if group_end <= reads_rect.top() || y >= reads_rect.bottom() { continue; }
+            if g.first_row > 0 && y > reads_rect.top() {
+                rp.hline(section.x_range(), y - rl.pitch / 2.0, Stroke::new(1.0, self.pal().rule));
             }
-            // Reads are loaded for a wider span than the view: count the group's reads on
-            // screen, and say when more are loaded beside it (a band of "28 reads" showing one).
-            let shown: usize = packed.rows[g.first_row..(g.first_row + g.rows).min(packed.rows.len())]
-                .iter()
-                .map(|row| {
-                    let from = row.partition_point(|&k| (reads[k].end as f64) <= vs);
-                    row[from..].iter().take_while(|&&k| (reads[k].start as f64) < ve).count()
-                })
-                .sum();
-            let label = if shown == g.reads {
-                format!("{}  ({} reads)", g.label, commas(g.reads as u64))
-            } else {
-                format!("{}  ({} reads in view, {} loaded)", g.label, commas(shown as u64), commas(g.reads as u64))
-            };
-            let galley = rp.layout_no_wrap(label, FontId::proportional(12.0), self.pal().text);
-            let at = Pos2::new(section.left() + 4.0, y + 1.0);
-            rp.rect_filled(Rect::from_min_size(at - Vec2::new(2.0, 1.0), galley.size() + Vec2::new(4.0, 2.0)), 2.0, self.pal().label_bg);
-            rp.galley(at, galley, self.pal().text);
+            let label = context_menu::truncated(&gp, &g.label, FontId::proportional(11.0), self.pal().text, rail.width() - 12.0);
+            let label_y = y.max(reads_rect.top()) + 1.0;
+            gp.galley(Pos2::new(rail.right() - 8.0 - label.size().x, label_y), label, self.pal().text);
+            if group_end - label_y >= 26.0 && rail.width() >= 60.0 {
+                let shown: usize = packed.rows[g.first_row..(g.first_row + g.rows).min(packed.rows.len())]
+                    .iter().map(|row| visible_in_row(reads, row, vs, ve).count()).sum();
+                gp.text(Pos2::new(rail.right() - 8.0, label_y + 13.0), Align2::RIGHT_TOP,
+                    format!("{} in view", commas(shown as u64)), FontId::proportional(9.0), muted);
+            }
         }
 
         // The selected read's alignments (mate, split parts), outlined wherever they are loaded.
-        if let Some(name) = &self.selected_read {
+        if !self.sv_view.active && let Some(name) = &self.selected_read {
             let first = (t.scroll_y / rl.pitch).floor() as usize;
-            let last = (((t.scroll_y + section.height() - READS_TOP) / rl.pitch).ceil() as usize).min(packed.rows.len());
+            let last = (((t.scroll_y + reads_rect.height()) / rl.pitch).ceil() as usize).min(packed.rows.len());
             for r in first..last {
                 let y = top + READS_TOP + r as f32 * rl.pitch - t.scroll_y;
                 for read in visible_in_row(reads, &packed.rows[r], vs, ve).filter(|x| &x.name == name) {
@@ -4229,13 +4300,19 @@ impl App {
             return;
         }
         let first_row = (t.scroll_y / rl.pitch).floor() as usize;
-        let last_row = (((t.scroll_y + section.height() - READS_TOP) / rl.pitch).ceil() as usize).min(packed.rows.len());
+        let last_row = (((t.scroll_y + reads_rect.height()) / rl.pitch).ceil() as usize).min(packed.rows.len());
         let letters = self.ppb >= f64::from(LETTERS_PPB);
         let font = FontId::monospace(10.0);
 
         for r in first_row..last_row {
             let y = top + READS_TOP + r as f32 * rl.pitch - t.scroll_y;
             for read in visible_in_row(reads, &packed.rows[r], vs, ve) {
+                if let Some(draw) = &t.sv
+                    && draw.dim
+                    && !packed.rows[r].iter().any(|&i| std::ptr::eq(read, &reads[i]) && draw.rows.prominent.contains(&i))
+                {
+                    continue;
+                }
                 if letters {
                     let clipped = if cur.style.soft_clips { &read.clip_mismatches[..] } else { &[] };
                     let from = read.mismatches.partition_point(|m| (m.pos as f64) < vs.floor());
@@ -4270,7 +4347,7 @@ impl App {
         let t = &self.tracks[i];
         let Some(cur) = &t.current else { return };
         let view = &cur.view;
-        let base = (vs + f64::from(pos.x - section.left()) / self.ppb).floor();
+        let base = (self.position_at_x(section, vs, pos.x)).floor();
         if base < view.region.start as f64 || base >= view.region.end as f64 {
             return;
         }
@@ -4279,7 +4356,7 @@ impl App {
         let contig = &view.region.contig;
 
         // Coverage column.
-        if (COVERAGE_TOP..COVERAGE_TOP + COVERAGE_H).contains(&y)
+        if tracks::coverage_rect(section).contains(pos)
             && let Coverage::PerBase(cols) = &*cur.coverage
         {
             let c = cols[(base - view.region.start) as usize];
@@ -4303,32 +4380,44 @@ impl App {
         }
 
         // Read under the pointer.
-        let packed = &cur.packed;
+        let packed = t.displayed_pack(cur);
         let Some((reads, _)) = &view.reads else { return };
-        if y < READS_TOP {
+        let reads_rect = tracks::reads_rect(section);
+        if !reads_rect.contains(pos) || pos.y >= reads_rect.bottom() {
             return;
         }
         let rl = tracks::row_layout(packed, cur.style);
         let row = ((y - READS_TOP + t.scroll_y) / rl.pitch).floor() as usize;
         let Some(row_reads) = packed.rows.get(row) else { return };
-        let k = row_reads.partition_point(|&i| reads[i].end <= base);
+        let clips = t.sv.is_some() && cur.style.soft_clips;
+        let extent = |r| ggv_layout::extent(r, clips);
+        let k = row_reads.partition_point(|&i| extent(&reads[i]).1 <= base);
         let Some(&idx) = row_reads.get(k) else { return };
         let r = &reads[idx];
-        if r.start > base {
+        if extent(r).0 > base {
             return;
         }
 
         let ry = section.top() + READS_TOP + row as f32 * rl.pitch - t.scroll_y;
         let x0 = self.x_of(section, vs, r.start as f64).max(section.left() - 2.0);
         let x1 = self.x_of(section, vs, r.end as f64).min(section.right() + 2.0);
-        painter.with_clip_rect(section).rect_stroke(
+        painter.with_clip_rect(reads_rect).rect_stroke(
             Rect::from_min_max(Pos2::new(x0, ry), Pos2::new(x1, ry + rl.row_h)),
             0.0,
             Stroke::new(1.0, self.pal().text),
             egui::StrokeKind::Outside,
         );
 
-        show_tooltip(response, self.read_lines(i, r, base));
+        let mut lines = self.read_lines(i, r, base);
+        if let Some(draw) = &t.sv {
+            if let Some(link) = draw.rows.linked.iter().find(|link| link.row == row) {
+                lines.push(format!("SV View · {}", link.relationship.label()));
+            }
+            if let Some(evidence) = draw.rows.evidence.get(&idx) {
+                lines.push(sv_evidence_label(*evidence));
+            }
+        }
+        show_tooltip(response, lines);
     }
 
     /// A read's summary, as its hover and its details window show it: name and track, place,
@@ -4501,7 +4590,7 @@ impl App {
         let r = (y / genes::PITCH).floor() as usize;
         let row = built.rows.get(r)?;
         let (vs, _) = self.visible();
-        let base = (vs + f64::from(pos.x - section.left()) / self.ppb).floor().max(0.0) as u64;
+        let base = (self.position_at_x(section, vs, pos.x)).floor().max(0.0) as u64;
         let k = row.partition_point(|&k| built.items[k].end <= base);
         let t = &built.items[*row.get(k)?];
         (t.start <= base).then_some((r, t))
@@ -4511,7 +4600,7 @@ impl App {
         let g = &self.genes[i];
         let Some(built) = &g.built else { return };
         let Some((r, t)) = self.gene_at(i, section, pos) else { return };
-        let base = (vs + f64::from(pos.x - section.left()) / self.ppb).floor() as u64;
+        let base = (self.position_at_x(section, vs, pos.x)).floor() as u64;
 
         let ry = section.top() + genes::ROWS_TOP + r as f32 * genes::PITCH - g.scroll_y;
         let x0 = self.x_of(section, vs, t.start as f64).max(section.left() - 2.0);
@@ -4641,13 +4730,13 @@ impl App {
             }
         }
         let name = self.custom_name(Hit::Signal(i)).map_or_else(|| format!("Signal  ·  {}", s.file_name()), str::to_owned);
-        self.header_title(painter, section, Hit::Signal(i), format!("{name}  ·  {state}"), Layout::grip(section).left() - 6.0);
+        self.header_title(painter, section, Hit::Signal(i), format!("{name}  ·  {state}"), Layout::gear_button(section).left() - 6.0);
         self.header_buttons(painter, section, Hit::Signal(i));
     }
 
     fn hover_signal(&self, response: &egui::Response, i: usize, section: Rect, pos: Pos2, vs: f64) {
         let s = &self.signals[i];
-        let base = vs + f64::from(pos.x - section.left()) / self.ppb;
+        let base = self.position_at_x(section, vs, pos.x);
         let row = if s.is_seg { ((pos.y - section.top() - HEADER_H - 2.0) / crate::signals::SEG_ROW_H).floor().max(0.0) as usize } else { 0 };
         let Some(b) = s.at(row, base) else { return };
         let contig = self.contigs.get(self.contig).map(|c| c.name.clone()).unwrap_or_default();
@@ -4838,7 +4927,7 @@ impl App {
     fn variant_at(&self, i: usize, section: Rect, pos: Pos2, vs: f64) -> Option<&ggv_io::Variant> {
         let cur = self.shown_variants(i)?;
         let slack = 2.0 / self.ppb;
-        let at = vs + f64::from(pos.x - section.left()) / self.ppb;
+        let at = self.position_at_x(section, vs, pos.x);
         let y = pos.y - section.top() - variants::SITE_TOP;
         let row = (y >= 0.0 && y < cur.site_rows as f32 * variants::SITE_PITCH).then(|| (y / variants::SITE_PITCH) as u16);
         cur.variants
@@ -4932,6 +5021,19 @@ impl App {
         }
         lines.push("click for every INFO field".to_owned());
         show_tooltip(response, lines);
+    }
+}
+
+fn sv_evidence_label(evidence: ggv_query::SvEvidence) -> String {
+    use ggv_query::SvEvidence;
+    match evidence {
+        SvEvidence::Cigar(n) => format!("Selected allele · supporting CIGAR event ({n} bp)"),
+        SvEvidence::Split => "Selected allele · supporting split".into(),
+        SvEvidence::Reference => "Selected allele · reference".into(),
+        SvEvidence::OtherAllele => "Selected allele · other allele".into(),
+        SvEvidence::Clipped => "Selected allele · clipped at breakpoint".into(),
+        SvEvidence::Insufficient => "Selected allele · insufficient evidence".into(),
+        SvEvidence::Unresolved => "Selected allele · evidence unresolved".into(),
     }
 }
 

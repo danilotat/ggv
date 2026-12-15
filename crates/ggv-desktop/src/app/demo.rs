@@ -1,5 +1,5 @@
 //! The demo (real HG002 long reads, 4.3 MB, downloaded once), the welcome shown when nothing is open,
-//! and a short tour: a deletion on one haplotype, Evidence at a base, methylation, variant review,
+//! and a short tour: a deletion on one haplotype, SV View, Evidence at a base, methylation, variant review,
 //! the command palette and agents, then what your own files need.
 
 use eframe::egui::{self, Align2, Rect, RichText, Vec2};
@@ -14,6 +14,10 @@ pub(super) const DEMO_ID: &str = "the demo";
 /// The tour's steps: a title, what to look at, and what "Show me" does.
 const STEPS: &[(&str, &str)] = &[
     ("A deletion on one haplotype", ""),
+    (
+        "Follow molecules in SV View",
+        "Both panes show a breakpoint of HG002’s 6.8 kb deletion, pbsv.DEL.567. Shared molecules line up across the panes. Hover an alignment to see its partner and allele evidence. Switch to Hide background to isolate deletion evidence while keeping coverage visible.",
+    ),
     ("Evidence at one base", ""),
     ("Methylation on each haplotype", ""),
     (
@@ -35,14 +39,19 @@ const TOUR_WIDTH: f32 = 320.0;
 
 /// What step `k` says: its own text, or its stop's in the demo.
 fn step_text(k: usize) -> &'static str {
-    let text = STEPS[k].1;
-    if text.is_empty() { demo::STOPS[k].1 } else { text }
+    match k {
+        0 => demo::STOPS[0].1,
+        2 => demo::STOPS[1].1,
+        3 => demo::STOPS[2].1,
+        _ => STEPS[k].1,
+    }
 }
 
 /// The step whose button opens the command palette. It and the step after it open something
 /// (the palette, a file dialog) instead of moving the view, so they do it on their button, not
 /// on arriving: Next used to put a file dialog in front of someone still reading the tour.
-const PALETTE_STEP: usize = 4;
+const PALETTE_STEP: usize = 5;
+const SV_STEP: usize = 1;
 
 /// The tour window's distance from the right and bottom edges of the tracks.
 const TOUR_MARGIN: Vec2 = Vec2::new(12.0, 12.0);
@@ -77,18 +86,19 @@ impl App {
             0 => {
                 self.style.group = GroupBy::Haplotype;
                 self.style.color = ColorBy::None;
-                self.goto(demo::STOPS[0].0);
+                self.pending_goto = Some(demo::STOPS[0].0.into());
             }
-            1 => {
-                self.show_evidence = true;
-                self.goto(demo::STOPS[1].0);
-            }
+            SV_STEP => self.open_demo_sv(),
             2 => {
-                self.style.group = GroupBy::Haplotype;
-                self.style.color = ColorBy::BaseMods;
-                self.goto(demo::STOPS[2].0);
+                self.show_evidence = true;
+                self.pending_goto = Some(demo::STOPS[1].0.into());
             }
             3 => {
+                self.style.group = GroupBy::Haplotype;
+                self.style.color = ColorBy::BaseMods;
+                self.pending_goto = Some(demo::STOPS[2].0.into());
+            }
+            4 => {
                 self.style.color = ColorBy::None;
                 if !self.variants.is_empty() {
                     self.start_review(0);
@@ -99,9 +109,27 @@ impl App {
         }
     }
 
+    pub(crate) fn open_demo_sv(&mut self) {
+        use crate::sv::{Endpoint, VariantContext};
+        use ggv_query::{SvKind, SvSite};
+
+        let left = Endpoint { contig: "chr20".into(), pos: 31_170_827, forward: None };
+        let right = Endpoint { contig: "chr20".into(), pos: 31_177_629, forward: None };
+        let site = SvSite { kind: SvKind::Deletion, start: left.pos, end: right.pos, len: right.pos - left.pos };
+        self.style.group = ggv_layout::GroupBy::Haplotype;
+        self.style.color = crate::tracks::ColorBy::Haplotype;
+        self.show_evidence = false;
+        self.inspect_breakpoints(VariantContext {
+            label: "pbsv.DEL.567 · ALT 1".into(), left, right: Some(right), site: Some(site),
+        }, true);
+    }
+
     /// Moves the tour to step `n`, showing its place when it has one (the steps before
     /// [`PALETTE_STEP`]).
     fn tour_go(&mut self, n: usize, ctx: &egui::Context) {
+        if self.tour == Some(SV_STEP) && n != SV_STEP {
+            self.sv_view.finish_tour_stop = true;
+        }
         self.tour = Some(n);
         if n < PALETTE_STEP {
             self.tour_show(n, ctx);
@@ -222,6 +250,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tour_visits_the_demo_deletion_in_sv_view() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/hg002-revio");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, super::super::Args {
+            bams: vec![data.join("HG002.revio.slices.bam")],
+            ..Default::default()
+        }).unwrap();
+        app.tour_go(SV_STEP, &ctx);
+        let request = app.sv_view.request.take().expect("the tour requests SV View on arrival");
+        assert!(request.tour);
+        let variant = request.variant.unwrap();
+        let mut vcf = ggv_io::VariantFile::open(data.join("HG002.revio.pbsv.vcf.gz")).unwrap();
+        let region = ggv_model::Region { contig: "chr20".into(), start: 31_170_327, end: 31_171_327 };
+        let records = vcf.query(&region, false).unwrap();
+        let record = records.iter().find(|r| r.id == "pbsv.DEL.567").unwrap();
+        assert_eq!(crate::sv::VariantContext::from_allele("chr20", record, 0).unwrap(), variant);
+        app.tour_go(SV_STEP + 1, &ctx);
+        assert!(app.sv_view.finish_tour_stop);
+        assert!(app.show_evidence);
+        assert_eq!(app.pending_goto.as_deref(), Some(demo::STOPS[1].0));
+    }
 
     /// Next and Back only move the view: the palette and the file dialog wait for their button.
     #[test]

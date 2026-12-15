@@ -10,7 +10,7 @@ const EQ: u32 = 7;
 const X: u32 = 8;
 
 /// A gapless aligned stretch (CIGAR `M`, `=`, `X`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Block {
     /// 0-based reference start.
     pub ref_start: u64,
@@ -20,7 +20,7 @@ pub struct Block {
 
 /// A deletion, reference skip, or insertion. For an insertion, `pos` is the reference position
 /// the inserted bases come before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Indel {
     pub pos: u64,
     pub len: u32,
@@ -115,6 +115,9 @@ pub struct AlignedRead {
     pub mismatches: Vec<Mismatch>,
     pub soft_clip_left: u32,
     pub soft_clip_right: u32,
+    /// Whether each outermost CIGAR operation is a soft clip, as used by SV queries.
+    #[serde(skip)]
+    pub terminal_soft_clips: [bool; 2],
     /// Soft-clipped bases that differ from the reference where the clip would align (just
     /// before `start` / after `end`); empty without a reference.
     pub clip_mismatches: Vec<Mismatch>,
@@ -186,6 +189,8 @@ pub fn decode_parts(read: &Read, reference: Option<(&[u8], u64)>, min_base_quali
     let start = read.position().max(0) as u64;
     let mut ref_pos = start;
     let mut query_pos: u32 = 0;
+    let ops = read.cigar();
+    let soft = |op: Option<&u32>| op.is_some_and(|&op| op & 0xf == S);
 
     let mut out = AlignedRead {
         name: String::from_utf8_lossy(read.name().strip_suffix(&[0]).unwrap_or(read.name()))
@@ -202,6 +207,7 @@ pub fn decode_parts(read: &Read, reference: Option<(&[u8], u64)>, min_base_quali
         mismatches: Vec::new(),
         soft_clip_left: 0,
         soft_clip_right: 0,
+        terminal_soft_clips: [soft(ops.first()), soft(ops.last())],
         clip_mismatches: Vec::new(),
         haplotype: ggv_query::haplotype(read).and_then(|v| u8::try_from(v).ok()),
         read_group: read.string_tag(*b"RG").map(|v| String::from_utf8_lossy(v).into()),
@@ -223,7 +229,6 @@ pub fn decode_parts(read: &Read, reference: Option<(&[u8], u64)>, min_base_quali
         });
     }
 
-    let ops = read.cigar();
     let has_seq = read.sequence_len() > 0;
     let quals = read.quality_scores();
 

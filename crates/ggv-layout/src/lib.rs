@@ -10,6 +10,7 @@ pub mod expr;
 mod pack;
 pub mod phase;
 mod read;
+pub mod sv;
 
 pub use coverage::{Coverage, CoverageBin, CoverageColumn, coverage_from_reads};
 use coverage::ColumnAccumulator;

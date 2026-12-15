@@ -18,7 +18,7 @@ use super::{App, Layout};
 use crate::{
     bookmarks::{self, Bookmark},
     diff, expr, finder, queue, seqsearch,
-    tracks::{COVERAGE_TOP, Style},
+    tracks::{HEADER_H, Style},
     util::commas,
 };
 
@@ -1846,7 +1846,7 @@ impl App {
                 let (x0, x1) = span(s.pos, s.pos + 1);
                 for i in [ia, ib] {
                     if let Some(sec) = layout.sections.get(i) {
-                        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, sec.top() + COVERAGE_TOP), Pos2::new(x1, sec.bottom())), 0.0, orange);
+                        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, sec.top() + HEADER_H), Pos2::new(x1, sec.bottom())), 0.0, orange);
                     }
                 }
                 painter.rect_filled(Rect::from_min_max(Pos2::new(x0, rect.top() + 16.0), Pos2::new(x1, rect.top() + 24.0)), 0.0, Color32::from_rgb(255, 140, 0));

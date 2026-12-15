@@ -26,6 +26,9 @@ pub struct Session {
     pub locus: Option<String>,
     /// The outlined base, 1-based, e.g. `chr17:43092919`.
     pub highlight: Option<String>,
+    /// The selected region in the pane, using the locus box's coordinate convention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     pub color: String,
     pub group: String,
     /// For `group: "base"`: the 1-based position.
@@ -76,6 +79,8 @@ pub struct Session {
     /// Split panes scroll and zoom together.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub linked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sv: Option<crate::sv::Settings>,
     /// The pane last clicked, 1-based.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_pane: Option<usize>,
@@ -91,15 +96,17 @@ pub struct PaneView {
     pub locus: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
 }
 
 /// The window's panes, as the shell last saw them (the shell runs one window per process).
-static WORKSPACE: std::sync::Mutex<Option<(Vec<PaneView>, bool, usize)>> = std::sync::Mutex::new(None);
+static WORKSPACE: std::sync::Mutex<Option<(Vec<PaneView>, bool, usize, Option<crate::sv::Settings>)>> = std::sync::Mutex::new(None);
 
 /// Records the window's panes, whether linked, and the active pane (0-based).
-pub fn set_workspace(panes: Vec<PaneView>, linked: bool, active: usize) {
+pub fn set_workspace(panes: Vec<PaneView>, linked: bool, active: usize, sv: Option<crate::sv::Settings>) {
     if let Ok(mut w) = WORKSPACE.lock() {
-        *w = Some((panes, linked, active));
+        *w = Some((panes, linked, active, sv));
     }
 }
 
@@ -290,12 +297,14 @@ impl Session {
     /// Fills in the window's other panes (when split) from what the shell last recorded.
     pub fn with_workspace(mut self) -> Self {
         if let Ok(w) = WORKSPACE.lock()
-            && let Some((panes, linked, active)) = w.as_ref()
-            && panes.len() > 1
+            && let Some((panes, linked, active, sv)) = w.as_ref()
         {
-            self.panes = panes.clone();
-            self.linked = *linked;
-            self.active_pane = Some(active + 1);
+            self.sv = sv.clone();
+            if panes.len() > 1 {
+                self.panes = panes.clone();
+                self.linked = *linked;
+                self.active_pane = Some(active + 1);
+            }
         }
         self
     }

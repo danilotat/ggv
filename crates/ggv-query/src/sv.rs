@@ -10,7 +10,7 @@
 
 use ggv_io::{BamFile, pasta::pileup::Read};
 use ggv_model::Region;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{PileupOptions, ReadCounts, Result};
 
@@ -29,7 +29,7 @@ const MIN_CLIP: u32 = 50;
 /// A read must align this far past each side of a site to show it.
 const FLANK: u64 = 50;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SvKind {
     Deletion,
@@ -42,7 +42,7 @@ pub enum SvKind {
 }
 
 /// An SV to test: 0-based breakpoints (`end == start` for an insertion) and its length.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SvSite {
     pub kind: SvKind,
     pub start: u64,
@@ -261,6 +261,94 @@ fn bridges(s: &Shape, site: &SvSite) -> bool {
     }
 }
 
+/// Evidence from one alignment for one selected allele.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvEvidence {
+    Cigar(u64),
+    Split,
+    Reference,
+    OtherAllele,
+    Clipped,
+    Insufficient,
+    Unresolved,
+}
+
+impl SvEvidence {
+    pub fn supports(self) -> bool {
+        matches!(self, Self::Cigar(_) | Self::Split)
+    }
+}
+
+/// Read-level inputs shared by consumers of decoded alignments. SA intervals must be
+/// on the site's contig. CIGAR events are supplied in reference order.
+pub struct SvAlignment {
+    pub start: u64,
+    pub end: u64,
+    pub deletions: Vec<(u64, u32)>,
+    pub insertions: Vec<(u64, u32)>,
+    pub clip_left: u32,
+    pub clip_right: u32,
+    pub others: Vec<(u64, u64)>,
+}
+
+pub fn cigar_reference_span(cigar: &str) -> Option<u64> {
+    Some(ref_span(parse_cigar(cigar)?.into_iter()))
+}
+
+pub fn classify_alignment(mut read: SvAlignment, site: &SvSite) -> SvEvidence {
+    let min = min_piece(site);
+    read.deletions.retain(|&(_, len)| len >= min);
+    read.insertions.retain(|&(_, len)| len >= min);
+    classify_shape(&Shape {
+        start: read.start, end: read.end, deletions: read.deletions, insertions: read.insertions,
+        clip_left: read.clip_left, clip_right: read.clip_right, others: read.others,
+        reverse: false, haplotype: 0,
+    }, site)
+}
+
+fn classify_shape(s: &Shape, site: &SvSite) -> SvEvidence {
+    if let Some(len) = cigar_event(s, site) {
+        return SvEvidence::Cigar(len);
+    }
+    if bridges(s, site) {
+        return SvEvidence::Split;
+    }
+    let w = site.slack();
+    let spans = |a: u64, b: u64| s.start + FLANK <= a && s.end >= b + FLANK;
+    // A large CIGAR event over or at breakpoint `b`: the read doesn't show the
+    // reference there (a deletion called as a breakend pair, say).
+    let jumps = |b: u64| {
+        s.deletions.iter().any(|&(p, n)| p <= b + FLANK && p + u64::from(n) + FLANK >= b) || s.insertions.iter().any(|(p, _)| p.abs_diff(b) <= w)
+    };
+    // An event of the same kind at least half the SV's size: another allele (smaller
+    // ones are alignment noise, common in long reads).
+    let other = match site.kind {
+        SvKind::Deletion => s.deletions.iter().any(|(p, n)| *p + w >= site.start && *p <= site.end + w && u64::from(*n) * 2 >= site.len),
+        SvKind::Insertion => s.insertions.iter().any(|(p, n)| p.abs_diff(site.start) <= w && u64::from(*n) * 2 >= site.len),
+        SvKind::Duplication => s.insertions.iter().any(|(p, n)| *p + w >= site.start && *p <= site.end + w && u64::from(*n) * 2 >= site.len),
+        SvKind::Rearrangement => jumps(site.start) || jumps(site.end),
+    };
+    if other {
+        return SvEvidence::OtherAllele;
+    }
+    let clean = match site.kind {
+        SvKind::Deletion => spans(site.start, site.end),
+        SvKind::Insertion => spans(site.start, site.start),
+        // Each copy aligns cleanly over one junction: only a read across the whole
+        // span without the extra copy shows the reference.
+        SvKind::Duplication => spans(site.start, site.end),
+        SvKind::Rearrangement => spans(site.start, site.start) || spans(site.end, site.end),
+    };
+    let clipped_at = |p: u64| (s.clip_left >= MIN_CLIP && s.start.abs_diff(p) <= w) || (s.clip_right >= MIN_CLIP && s.end.abs_diff(p) <= w);
+    if clean {
+        SvEvidence::Reference
+    } else if clipped_at(site.start) || clipped_at(site.end) {
+        SvEvidence::Clipped
+    } else {
+        SvEvidence::Insufficient
+    }
+}
+
 /// Read support for `site`, from reads overlapping its breakpoints.
 pub fn sv_support(bam: &mut BamFile, contig: &str, site: &SvSite, opts: &PileupOptions) -> Result<SvSupport> {
     let w = site.slack();
@@ -287,56 +375,30 @@ pub fn sv_support(bam: &mut BamFile, contig: &str, site: &SvSite, opts: &PileupO
                 return Ok(());
             }
             let s = shape(&read, contig, min_piece(site));
-            let event = cigar_event(&s, site);
-            if event.is_some() || bridges(&s, site) {
-                out.supporting += 1;
-                out.support_by_haplotype[s.haplotype] += 1;
-                if s.reverse {
-                    out.reverse += 1;
-                } else {
-                    out.forward += 1;
-                }
-                match event {
-                    Some(n) => {
-                        out.in_cigar += 1;
-                        lengths.push(n);
+            match classify_shape(&s, site) {
+                evidence @ (SvEvidence::Cigar(_) | SvEvidence::Split) => {
+                    out.supporting += 1;
+                    out.support_by_haplotype[s.haplotype] += 1;
+                    if s.reverse {
+                        out.reverse += 1;
+                    } else {
+                        out.forward += 1;
                     }
-                    None => out.split += 1,
+                    match evidence {
+                        SvEvidence::Cigar(n) => {
+                            out.in_cigar += 1;
+                            lengths.push(n);
+                        }
+                        _ => out.split += 1,
+                    }
                 }
-                return Ok(());
-            }
-            let spans = |a: u64, b: u64| s.start + FLANK <= a && s.end >= b + FLANK;
-            // A large CIGAR event over or at breakpoint `b`: the read doesn't show the
-            // reference there (a deletion called as a breakend pair, say).
-            let jumps = |b: u64| {
-                s.deletions.iter().any(|&(p, n)| p <= b + FLANK && p + u64::from(n) + FLANK >= b) || s.insertions.iter().any(|(p, _)| p.abs_diff(b) <= w)
-            };
-            // An event of the same kind at least half the SV's size: another allele (smaller
-            // ones are alignment noise, common in long reads).
-            let other = match site.kind {
-                SvKind::Deletion => s.deletions.iter().any(|(p, n)| *p + w >= site.start && *p <= site.end + w && u64::from(*n) * 2 >= site.len),
-                SvKind::Insertion => s.insertions.iter().any(|(p, n)| p.abs_diff(site.start) <= w && u64::from(*n) * 2 >= site.len),
-                SvKind::Duplication => s.insertions.iter().any(|(p, n)| *p + w >= site.start && *p <= site.end + w && u64::from(*n) * 2 >= site.len),
-                SvKind::Rearrangement => jumps(site.start) || jumps(site.end),
-            };
-            if other {
-                out.other_allele += 1;
-                return Ok(());
-            }
-            let clean = match site.kind {
-                SvKind::Deletion => spans(site.start, site.end),
-                SvKind::Insertion => spans(site.start, site.start),
-                // Each copy aligns cleanly over one junction: only a read across the whole
-                // span without the extra copy shows the reference.
-                SvKind::Duplication => spans(site.start, site.end),
-                SvKind::Rearrangement => spans(site.start, site.start) || spans(site.end, site.end),
-            };
-            let clipped_at = |p: u64| (s.clip_left >= MIN_CLIP && s.start.abs_diff(p) <= w) || (s.clip_right >= MIN_CLIP && s.end.abs_diff(p) <= w);
-            if clean {
-                out.reference += 1;
-                out.reference_by_haplotype[s.haplotype] += 1;
-            } else if clipped_at(site.start) || clipped_at(site.end) {
-                out.clipped += 1;
+                SvEvidence::Reference => {
+                    out.reference += 1;
+                    out.reference_by_haplotype[s.haplotype] += 1;
+                }
+                SvEvidence::OtherAllele => out.other_allele += 1,
+                SvEvidence::Clipped => out.clipped += 1,
+                SvEvidence::Insufficient | SvEvidence::Unresolved => {}
             }
             Ok(())
         })?;

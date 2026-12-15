@@ -63,6 +63,7 @@ pub(super) enum Sub {
     Color,
     /// A variant track's site colouring.
     Sites(usize),
+    SvRead(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +129,7 @@ pub(super) enum Opt {
     /// "Tag" with a field for its two letters (group or colour by any read tag).
     Tag,
     Sites(SiteColor),
+    SvRead(String, u64, bool, Option<u8>),
 }
 
 const SORTS: [SortBy; 5] = [SortBy::Base, SortBy::Strand, SortBy::MappingQuality, SortBy::Start, SortBy::InsertSize];
@@ -180,6 +182,11 @@ impl App {
             let mut here = vec![Entry::SortBase, Entry::Open(Sub::Sort), Entry::Open(Sub::Group), Entry::Open(Sub::Color)];
             if m.read.is_some() {
                 here.push(Entry::ReadDetails);
+                if let Some(Hit::Track(i)) = m.hit
+                    && !self.sub_opts(m, Sub::SvRead(i)).is_empty()
+                {
+                    here.push(Entry::Open(Sub::SvRead(i)));
+                }
             }
             groups.push(here);
             groups.push([Toggle::SoftClips, Toggle::LinkSplits, Toggle::ViewPairs].map(Entry::Toggle).to_vec());
@@ -206,6 +213,16 @@ impl App {
                 let Some(v) = self.variants.get(i) else { return Vec::new() };
                 std::iter::once(Opt::Sites(SiteColor::AlleleFrequency)).chain(v.info_fields.iter().map(|f| Opt::Sites(SiteColor::Info(f.id.clone())))).collect()
             }
+            Sub::SvRead(i) => {
+                let (Some(read), Some(track)) = (&m.read, self.tracks.get(i)) else { return Vec::new() };
+                let mate = read.mate.and_then(|m| {
+                    let contig = track.contigs().get(usize::try_from(m.contig_id).ok()?)?;
+                    Some(Opt::SvRead(contig.name.clone(), u64::try_from(m.pos).ok()?, m.reverse, None))
+                });
+                mate.into_iter().chain(read.supplementary.iter().map(|sa| {
+                    Opt::SvRead(sa.contig.clone(), sa.pos, sa.reverse, Some(sa.mapq))
+                })).collect()
+            }
         }
     }
 
@@ -217,6 +234,7 @@ impl App {
             Entry::Open(Sub::Color) => "Color by".into(),
             Entry::Open(Sub::Sites(_)) => "Color sites".into(),
             Entry::ReadDetails => "Read details".into(),
+            Entry::Open(Sub::SvRead(_)) => "Open in SV View".into(),
             Entry::Toggle(t) => t.label().into(),
             Entry::CopyPosition => "Copy position".into(),
             Entry::Bookmark => "Bookmark position".into(),
@@ -232,6 +250,7 @@ impl App {
             Sub::Group => sentence(&group_label(self.style.group)),
             Sub::Color => sentence(&color_text(self.style.color).replace("tag:", "tag ")),
             Sub::Sites(i) => self.variants.get(i).map_or_else(String::new, |v| sentence(v.color.name())),
+            Sub::SvRead(_) => String::new(),
         }
     }
 
@@ -244,6 +263,11 @@ impl App {
             Opt::Tag => "Tag".into(),
             Opt::Sites(SiteColor::AlleleFrequency) => "Allele frequency (AF)".into(),
             Opt::Sites(SiteColor::Info(id)) => id.clone(),
+            Opt::SvRead(contig, pos, reverse, mapq) => {
+                let strand = if *reverse { "−" } else { "+" };
+                let (kind, quality) = mapq.map_or(("Mate", String::new()), |q| ("Split", format!(" · MAPQ {q}")));
+                format!("{kind} {contig}:{} ({strand}{quality})", commas(pos + 1))
+            }
         }
     }
 
@@ -258,6 +282,7 @@ impl App {
                 _ => false,
             },
             Opt::Sites(c) => matches!(sub, Sub::Sites(i) if self.variants.get(i).is_some_and(|v| v.color == *c)),
+            Opt::SvRead(..) => false,
         }
     }
 
@@ -331,6 +356,11 @@ impl App {
                     && let Some(v) = self.variants.get_mut(i)
                 {
                     v.color = c;
+                }
+            }
+            Opt::SvRead(contig, pos, _, _) => {
+                if let (Sub::SvRead(i), Some(read)) = (sub, m.read.as_ref()) {
+                    self.open_read_in_sv(i, read, &contig, pos);
                 }
             }
         }
@@ -537,7 +567,7 @@ impl App {
         let copy = Rect::from_min_max(pos2(rect.right() - 46.0, rect.top() + 1.0), pos2(rect.right() - 4.0, rect.bottom() - 1.0));
         let room = if hovered { copy.left() - 6.0 } else { rect.right() - 8.0 } - (rect.left() + 8.0);
         let font = FontId::monospace(11.5);
-        let galley = truncated(ui, &read.name, font, p.text_muted, room);
+        let galley = truncated(ui.painter(), &read.name, font, p.text_muted, room);
         ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, p.text_muted);
         if hovered {
             let b = ui.put(copy, egui::Button::new(egui::RichText::new("Copy").small()).frame_when_inactive(false)).on_hover_text("Copy the read name");
@@ -590,7 +620,7 @@ impl App {
                 chevron_right(painter, chevron, p.text_muted);
                 let value = self.sub_value(sub);
                 let room = chevron.left() - 8.0 - (rect.left() + 8.0 + text_w(ui, &label, 13.0) + 16.0);
-                let galley = truncated(ui, &value, FontId::proportional(12.0), p.text_muted, room.max(0.0));
+                let galley = truncated(ui.painter(), &value, FontId::proportional(12.0), p.text_muted, room.max(0.0));
                 painter.galley(pos2(chevron.left() - 8.0 - galley.size().x, y - galley.size().y / 2.0), galley, p.text_muted);
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, format!("{label}: {}", self.sub_value(sub))));
                 return (r, rect);
@@ -662,10 +692,10 @@ impl App {
 }
 
 /// `text` laid out on one line, shortened with an ellipsis to fit `room`.
-fn truncated(ui: &egui::Ui, text: &str, font: FontId, color: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
+pub(super) fn truncated(painter: &egui::Painter, text: &str, font: FontId, color: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(1.0));
-    ui.fonts_mut(|f| f.layout_job(job))
+    painter.layout_job(job)
 }
 
 fn text_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {

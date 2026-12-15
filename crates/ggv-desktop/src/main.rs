@@ -28,6 +28,7 @@ mod review;
 mod seqsearch;
 mod session;
 mod store;
+mod sv;
 mod shell;
 mod signals;
 mod track;
