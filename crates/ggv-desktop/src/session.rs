@@ -26,6 +26,9 @@ pub struct Session {
     pub locus: Option<String>,
     /// The outlined base, 1-based, e.g. `chr17:43092919`.
     pub highlight: Option<String>,
+    /// The selected region in the pane, using the locus box's coordinate convention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     pub color: String,
     pub group: String,
     /// For `group: "base"`: the 1-based position.
@@ -93,6 +96,8 @@ pub struct PaneView {
     pub locus: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
 }
 
 /// The window's panes, as the shell last saw them (the shell runs one window per process).

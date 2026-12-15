@@ -63,7 +63,7 @@ pub struct Uniforms {
     pub cov_scale: f32,
     pub cov_bottom: f32,
     pub offset_frac: f32,
-    pub _pad: f32,
+    pub scroll_bottom: f32,
 }
 
 const _: () = assert!(size_of::<Uniforms>() % 16 == 0);

@@ -20,13 +20,14 @@ use eframe::egui::{self, Pos2, Rect, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 
 use super::{App, Hit, Layout, MIN_SECTION_H, TRACKS_TOP};
-use crate::{genes, tracks::READS_TOP, variants};
+use crate::{genes, tracks::ALIGNMENT_CHROME, variants};
 
 /// Room under the coverage for a one-line note ("Zoom in to see reads").
 const NOTE_H: f32 = 22.0;
 
 /// The track-stack scrollbar's width.
 const STACK_BAR_W: f32 = 10.0;
+pub(super) const TRACK_MARGIN_W: f32 = 96.0;
 
 /// The track-stack scrollbar, when the tracks don't all fit.
 #[derive(Clone, Copy, Debug)]
@@ -299,7 +300,7 @@ impl App {
             Hit::Track(i) => {
                 let (vs, ve) = self.visible();
                 if !self.contigs.is_empty() && ve - vs > super::read_window() as f64 {
-                    return Some((READS_TOP + NOTE_H, true));
+                    return Some((ALIGNMENT_CHROME + NOTE_H, true));
                 }
                 let track = &self.tracks[i];
                 let cur = track.current.as_ref()?;
@@ -307,10 +308,10 @@ impl App {
                 // Reads loaded around the view but none on it: coverage and "No reads in view",
                 // not a tall empty band sized to rows off screen.
                 if !super::reads_in_view(reads, track.displayed_pack(cur), vs, ve) {
-                    return Some((READS_TOP + NOTE_H, true));
+                    return Some((ALIGNMENT_CHROME + NOTE_H, true));
                 }
                 let rl = crate::tracks::row_layout(track.displayed_pack(cur), cur.style);
-                Some((READS_TOP + rl.content_height() + 12.0, false))
+                Some((ALIGNMENT_CHROME + rl.content_height() + 12.0, false))
             }
             Hit::Genes(i) => {
                 let rows = self.genes[i].built.as_ref()?.rows.len().max(1);
@@ -328,7 +329,7 @@ impl App {
     /// alignment track: its coverage and two rows of reads).
     pub(super) fn readable_height(&self, hit: Hit) -> f32 {
         match hit {
-            Hit::Track(_) => READS_TOP + 24.0,
+            Hit::Track(_) => ALIGNMENT_CHROME + 24.0,
             Hit::Genes(_) => genes::ROWS_TOP + genes::PITCH + 2.0,
             Hit::Variants(i) => {
                 let v = &self.variants[i];
@@ -430,7 +431,7 @@ impl App {
             }
             first = self.stack_first.min(last_first);
             let above: f32 = fits[..first].iter().map(|f| f.h).sum();
-            let track = Rect::from_min_max(Pos2::new(rect.right() - STACK_BAR_W, top), Pos2::new(rect.right(), rect.bottom()));
+            let track = Rect::from_min_max(Pos2::new(rect.right(), top), Pos2::new(rect.right() + STACK_BAR_W, rect.bottom()));
             let t0 = track.top() + track.height() * above / total;
             let t1 = (t0 + track.height() * avail / total).min(track.bottom());
             stack = Some(StackBar { track, thumb: Rect::from_min_max(Pos2::new(track.left(), t0), Pos2::new(track.right(), t1)), first, last_first, count: items.len() });
@@ -441,7 +442,6 @@ impl App {
                 grow(&mut fits[first..], avail - shown);
             }
         }
-        let rect = if stack.is_some() { Rect::from_min_max(rect.min, Pos2::new(rect.right() - STACK_BAR_W, rect.bottom())) } else { rect };
         let heights: Vec<f32> = fits.iter().map(|f| f.h).collect();
         let mut y = top;
         for (k, (key, hit)) in items.into_iter().enumerate() {
@@ -493,9 +493,51 @@ impl App {
         painter.rect_filled(bar.thumb.shrink2(egui::vec2(2.0, 1.0)).translate(egui::vec2(0.5, 0.0)), 3.0, pal.muted);
     }
 
-    /// What can be taken hold of: a grip in each header (drag to move the track) and a notch on
-    /// each edge between tracks (drag to resize), both stronger under the pointer, and the edge
-    /// being dragged drawn as a line.
+    pub(super) fn draw_track_margin(&self, painter: &egui::Painter, layout: &Layout, margin: Rect, hover: Option<Pos2>) {
+        let pal = self.pal();
+        painter.rect_filled(margin, 0.0, pal.label_bg);
+        painter.vline(margin.right() - 0.5, margin.y_range(), Stroke::new(1.0, pal.rule));
+        if margin.width() >= 40.0 {
+            let at = Pos2::new(margin.right() - 8.0, margin.top() + super::REF_TOP + super::REF_H / 2.0);
+            let label = if margin.width() >= 58.0 { "Reference" } else { "Ref" };
+            painter.text(at, egui::Align2::RIGHT_CENTER, label, egui::FontId::proportional(10.0), pal.muted);
+        }
+        for (k, r) in &layout.order {
+            let header = Layout::margin_header(*r).intersect(margin);
+            if !header.is_positive() { continue; }
+            let ink = self.ink_of(Some(k));
+            let hot = hover.is_some_and(|p| header.contains(p)) ||
+                matches!(&self.arranging, Some(Arranging::Move { key, .. }) if key == k);
+            painter.rect_filled(header, 0.0, ink.fill);
+            if hot {
+                painter.rect_filled(header.shrink(1.0), 2.0, self.pal().rule.gamma_multiply(0.55));
+            }
+            painter.hline(header.x_range(), header.top() + 0.5, Stroke::new(1.0, pal.rule_strong));
+            let c = if hot { ink.text } else { ink.muted };
+            if header.width() >= 38.0 {
+                let wide = header.width() >= 58.0;
+                let name = match k.0 {
+                    Kind::Alignments if !wide => "Read",
+                    Kind::Alignments => "Reads",
+                    Kind::Variants if !wide => "Var",
+                    Kind::Variants => "Variants",
+                    Kind::Genes if !wide => "Gene",
+                    Kind::Genes => "Genes",
+                    Kind::Signals if !wide => "Sig",
+                    Kind::Signals => "Signal",
+                };
+                painter.text(Pos2::new(header.right() - 8.0, header.center().y), egui::Align2::RIGHT_CENTER, name, egui::FontId::proportional(10.0), c);
+            }
+            let grip = Pos2::new(header.left() + 9.0, header.center().y);
+            for x in [-2.0, 2.0] {
+                for y in [-4.0, 0.0, 4.0] {
+                    painter.circle_filled(grip + Vec2::new(x, y), 1.15, c);
+                }
+            }
+        }
+    }
+
+    /// The notch on each resizable edge and the line for the active resize.
     pub(super) fn draw_affordances(&self, painter: &egui::Painter, layout: &Layout, hover: Option<Pos2>) {
         let pal = self.pal();
         let accent = egui::Color32::from_rgb(64, 132, 230);
@@ -504,18 +546,6 @@ impl App {
             Some(Arranging::Move { .. }) => return,
             None => None,
         };
-        let header = hover.and_then(|p| layout.header_at(p)).map(|(k, _)| k);
-        for (k, r) in &layout.order {
-            let grip = Layout::grip(*r);
-            let ink = self.ink_of(Some(k));
-            let c = if header == Some(k) { ink.text } else { ink.muted };
-            for col in 0..2 {
-                for row in 0..3 {
-                    let at = grip.center() + Vec2::new((col as f32 - 0.5) * 5.0, (row as f32 - 1.0) * 5.0);
-                    painter.circle_filled(at, 1.4, c);
-                }
-            }
-        }
         let edge = hover.and_then(|p| layout.edge_at(p)).map(|(k, _)| k);
         for (k, r) in &layout.order[..layout.resize_edges()] {
             let y = r.bottom();
@@ -622,13 +652,15 @@ impl App {
         }
         if response.drag_stopped() {
             if let Arranging::Move { key, y } = arranging {
-                let mut order: Vec<Key> = layout.order.iter().map(|(k, _)| k.clone()).collect();
-                let target = drop_index(layout, y);
+                let mut order = self.arrangement.ordered(&self.track_keys());
+                let target = layout.order.get(drop_index(layout, y))
+                    .and_then(|(key, _)| order.iter().position(|k| k == key))
+                    .unwrap_or(order.len());
                 if let Some(from) = order.iter().position(|k| *k == key) {
                     let k = order.remove(from);
                     order.insert(if target > from { target - 1 } else { target }, k);
+                    self.arrangement.order = order;
                 }
-                self.arrangement.order = order;
             }
             self.arranging = None;
         }
@@ -668,10 +700,10 @@ impl Layout {
         self.order[..self.resize_edges()].iter().find(|(k, r)| (p.y - r.bottom()).abs() <= EDGE && r.x_range().contains(p.x) && !self.collapsed.contains(k))
     }
 
-    /// The track whose header (a handle for moving it) `p` is on, its buttons aside.
+    /// The track whose header or margin grip is under the pointer.
     pub(super) fn header_at(&self, p: Pos2) -> Option<&(Key, Rect)> {
         self.order.iter().find(|(_, r)| {
-            (r.top()..r.top() + HEADER_H).contains(&p.y) && r.x_range().contains(p.x) && !Layout::close_button(*r).contains(p) && !Layout::collapse_button(*r).contains(p) && !Layout::gear_button(*r).contains(p)
+            Self::margin_header(*r).contains(p) || ((r.top()..r.top() + HEADER_H).contains(&p.y) && r.x_range().contains(p.x) && !Layout::close_button(*r).contains(p) && !Layout::collapse_button(*r).contains(p) && !Layout::gear_button(*r).contains(p))
         })
     }
 
@@ -685,10 +717,20 @@ impl Layout {
         Layout::close_button(section).translate(Vec2::new(-22.0, 0.0))
     }
 
-    /// The grip drawn in a header, just left of the settings gear.
-    pub(super) fn grip(section: Rect) -> Rect {
-        Rect::from_min_size(Pos2::new(Layout::gear_button(section).left() - 16.0, section.top() + 2.0), Vec2::new(12.0, HEADER_H - 4.0))
+    /// One horizontal genomic coordinate range for the ruler, reference and all track data.
+    pub(super) fn data_rect(area: Rect) -> Rect {
+        let margin = TRACK_MARGIN_W.min(area.width() * 0.22);
+        let rail = STACK_BAR_W.min(area.width() * 0.08);
+        Rect::from_min_max(Pos2::new(area.left() + margin, area.top()), Pos2::new(area.right() - rail, area.bottom()))
     }
+
+    fn margin_header(section: Rect) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(section.left() - TRACK_MARGIN_W, section.top()),
+            Pos2::new(section.left(), section.top() + HEADER_H),
+        )
+    }
+
 }
 
 /// The smallest a person can drag a track of `kind` to.

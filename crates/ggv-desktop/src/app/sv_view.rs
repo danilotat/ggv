@@ -158,7 +158,7 @@ impl App {
             let Some(draw) = &t.sv else { continue };
             let Some(cur) = &t.current else { continue };
             let Some((reads, _)) = &cur.view.reads else { continue };
-            let clip = Rect::from_min_max(Pos2::new(section.left(), section.top() + READS_TOP), section.max).intersect(rect);
+            let clip = tracks::reads_rect(section).intersect(rect);
             if !clip.is_positive() { continue; }
             let packed = &draw.rows.packed;
             let rl = tracks::row_layout(packed, cur.style);

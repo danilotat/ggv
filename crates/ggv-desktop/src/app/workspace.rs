@@ -29,7 +29,7 @@ pub(super) enum OpenedAs {
 }
 
 impl App {
-    /// This pane's view and outlined base, for saving a split window.
+    /// This pane’s locus, outlined base and selected region.
     /// (Called every frame: just these two, not a whole session, which clones every path,
     /// bookmark and overlay.)
     pub fn pane_view(&self) -> PaneView {
@@ -38,6 +38,9 @@ impl App {
         PaneView {
             locus: Some(format!("{}:{}-{}", c.name, vs.max(0.0) as u64 + 1, ve.min(self.contig_len()) as u64)),
             highlight: self.highlight.and_then(|(ci, pos)| self.contigs.get(ci).map(|c| format!("{}:{}", c.name, pos + 1))),
+            selection: self.selection.and_then(|(ci, start, end)| {
+                self.contigs.get(ci).map(|c| format!("{}:{}-{end}", c.name, start + 1))
+            }),
         }
     }
 
@@ -52,6 +55,9 @@ impl App {
         if let Some(l) = &s.locus {
             self.pending_goto = Some(l.clone());
             self.pending_highlight = s.highlight.clone();
+            if self.pending_select.is_none() {
+                self.pending_select = s.selection.clone();
+            }
         }
     }
 
@@ -170,6 +176,7 @@ impl App {
         let now = self.session();
         s.locus = now.locus.or(s.locus);
         s.highlight = now.highlight.or(s.highlight);
+        s.selection = now.selection.or(s.selection);
         s.panes.clear();
         self.apply_session(s, false, ctx);
     }

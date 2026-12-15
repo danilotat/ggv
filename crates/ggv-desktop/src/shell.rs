@@ -141,7 +141,7 @@ impl Shell {
 
     /// Adds a pane showing the active pane's files, at `locus` (or the active pane's view).
     fn split(&mut self, ctx: &egui::Context, locus: Option<String>) {
-        self.split_at(ctx, locus.map(|l| session::PaneView { locus: Some(l), highlight: None }), None);
+        self.split_at(ctx, locus.map(|l| session::PaneView { locus: Some(l), ..Default::default() }), None);
     }
 
     /// Adds a pane at `view` (or the active pane's view), with `select_read` selected in it.
@@ -150,9 +150,11 @@ impl Shell {
             return;
         }
         let mut s = self.panes[self.active].current_session();
+        s.selection = None;
         if let Some(v) = view {
             s.locus = v.locus;
             s.highlight = v.highlight;
+            s.selection = v.selection;
         }
         match App::new(ctx, Args { session: Some(s), select_read, bookmarks: Some(self.bookmarks.clone()), overlays: Some(self.overlays.clone()), ..Default::default() }) {
             Ok(mut pane) => {
@@ -171,7 +173,7 @@ impl Shell {
             self.panes[self.active].notify(format!("At most {MAX_PANES} panes: close one to view {} beside this one", r.locus));
             return;
         }
-        self.split_at(ctx, Some(session::PaneView { locus: Some(r.locus), highlight: None }), r.read);
+        self.split_at(ctx, Some(session::PaneView { locus: Some(r.locus), ..Default::default() }), r.read);
     }
 
     fn close(&mut self, i: usize) {
@@ -445,7 +447,7 @@ impl Shell {
                 }
                 self.set_active(pane);
                 let before = self.panes.len();
-                self.split_at(ctx, Some(session::PaneView { locus: Some(locus), highlight: None }), None);
+                self.split_at(ctx, Some(session::PaneView { locus: Some(locus), ..Default::default() }), None);
                 if self.panes.len() == before { return; }
                 let partner = self.panes.pop().expect("new pane");
                 self.panes.insert(pane + 1, partner);
@@ -873,8 +875,10 @@ impl eframe::App for Shell {
                         ui.add_space(PANE_LABEL_INSET);
                         let label = pane.locus_label().unwrap_or_else(|| "loading…".to_owned());
                         let text = egui::RichText::new(label).monospace();
-                        let label = egui::Label::new(if i == self.active { text.strong() } else { text.weak() });
-                        ui.add(if pane.sv_view.coordinated { label.truncate() } else { label });
+                        let text = if i == self.active { text.strong() } else { text.weak() };
+                        let close_space = 58.0 + ui.spacing().item_spacing.x;
+                        let width = (ui.available_width() - close_space).max(1.0);
+                        ui.add_sized([width, ui.spacing().interact_size.y], egui::Label::new(text).truncate().halign(egui::Align::LEFT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(PANE_LABEL_INSET);
                             if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
@@ -1021,6 +1025,56 @@ mod tests {
         assert!(shell.sv.is_none() && shell.linked);
         assert_eq!(shell.panes.len(), 2);
         assert_eq!(shell.panes[1].sv_pane_id(), other);
+    }
+
+    #[test]
+    fn split_session_restores_track_order_and_each_panes_region() {
+        let bam = test_bam().expect("checked-in alignment fixture");
+        let ctx = egui::Context::default();
+        let data = bam.parent().unwrap();
+        let vcf = data.join("HG002.revio.pbsv.vcf.gz");
+        let mut s = Session {
+            version: session::VERSION,
+            bams: vec![bam.clone()],
+            vcfs: vec![vcf.clone()],
+            ..Default::default()
+        };
+        s.track_layout = serde_json::from_value(json!([
+            {"kind": "alignments", "path": bam, "name": "HG002 reads"},
+            {"kind": "variants", "path": vcf}
+        ])).unwrap();
+        // An older session can supply the outlined base while omitting the region selection.
+        s.panes = serde_json::from_value(json!([
+            {"locus": "chr20:31170328-31171327", "highlight": "chr20:31170826"},
+            {"locus": "chr20:31177130-31178129", "highlight": "chr20:31177628"}
+        ])).unwrap();
+        assert!(s.panes.iter().all(|p| p.selection.is_none()));
+        s.panes[0].selection = Some("chr20:31170725-31170925".into());
+        s.panes[1].selection = Some("chr20:31177500-31177900".into());
+        let serialized = serde_json::to_string(&s).unwrap();
+        let s: Session = serde_json::from_str(&serialized).unwrap();
+        let mut shell = Shell::with_pane(&ctx, Args { session: Some(s.clone()), ..Default::default() }, false, None).unwrap();
+        let restored = shell.panes[0].take_pending_panes().unwrap();
+        shell.rebuild_panes(&ctx, &restored);
+        for _ in 0..4 {
+            let frame = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1250.0, 900.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(frame, |ui| {
+                for pane in &mut shell.panes { pane.windows(&ctx); }
+                ui.columns(2, |cols| {
+                    for (pane, col) in shell.panes.iter_mut().zip(cols) { pane.body(col); }
+                });
+            }).textures_delta.clear();
+        }
+        for (pane, saved) in shell.panes.iter().zip(s.panes.iter()) {
+            let actual = pane.pane_view();
+            assert_eq!(actual.locus, saved.locus);
+            assert_eq!(actual.highlight, saved.highlight);
+            assert_eq!(actual.selection, saved.selection);
+            assert_eq!(pane.current_session().track_layout, s.track_layout);
+        }
     }
 
     #[test]

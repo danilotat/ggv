@@ -567,7 +567,7 @@ impl App {
         let copy = Rect::from_min_max(pos2(rect.right() - 46.0, rect.top() + 1.0), pos2(rect.right() - 4.0, rect.bottom() - 1.0));
         let room = if hovered { copy.left() - 6.0 } else { rect.right() - 8.0 } - (rect.left() + 8.0);
         let font = FontId::monospace(11.5);
-        let galley = truncated(ui, &read.name, font, p.text_muted, room);
+        let galley = truncated(ui.painter(), &read.name, font, p.text_muted, room);
         ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, p.text_muted);
         if hovered {
             let b = ui.put(copy, egui::Button::new(egui::RichText::new("Copy").small()).frame_when_inactive(false)).on_hover_text("Copy the read name");
@@ -620,7 +620,7 @@ impl App {
                 chevron_right(painter, chevron, p.text_muted);
                 let value = self.sub_value(sub);
                 let room = chevron.left() - 8.0 - (rect.left() + 8.0 + text_w(ui, &label, 13.0) + 16.0);
-                let galley = truncated(ui, &value, FontId::proportional(12.0), p.text_muted, room.max(0.0));
+                let galley = truncated(ui.painter(), &value, FontId::proportional(12.0), p.text_muted, room.max(0.0));
                 painter.galley(pos2(chevron.left() - 8.0 - galley.size().x, y - galley.size().y / 2.0), galley, p.text_muted);
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, format!("{label}: {}", self.sub_value(sub))));
                 return (r, rect);
@@ -692,10 +692,10 @@ impl App {
 }
 
 /// `text` laid out on one line, shortened with an ellipsis to fit `room`.
-fn truncated(ui: &egui::Ui, text: &str, font: FontId, color: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
+pub(super) fn truncated(painter: &egui::Painter, text: &str, font: FontId, color: Color32, room: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(1.0));
-    ui.fonts_mut(|f| f.layout_job(job))
+    painter.layout_job(job)
 }
 
 fn text_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {

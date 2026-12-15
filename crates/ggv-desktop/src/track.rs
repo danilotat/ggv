@@ -434,7 +434,7 @@ impl Track {
     /// How far the read rows can scroll in a section of height `section_h`.
     pub fn max_scroll(&self, style: Style, section_h: f32) -> f32 {
         self.row_layout(style)
-            .map_or(0.0, |rl| (rl.content_height() - (section_h - tracks::READS_TOP) + 12.0).max(0.0))
+            .map_or(0.0, |rl| (rl.content_height() - tracks::reads_height(section_h) + 12.0).max(0.0))
     }
 }
 
