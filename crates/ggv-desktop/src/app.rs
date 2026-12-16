@@ -2708,6 +2708,7 @@ impl App {
                     ("Alignments (BAM, CRAM)…", actions::Action::AddBam),
                     ("Variants (VCF, BCF)…", actions::Action::AddVcf),
                     ("Genes (GTF, GFF3, BED)…", actions::Action::AddGenes),
+                    ("Signals (bigWig, bedGraph, SEG)…", actions::Action::AddSignals),
                     ("URL (https, s3, gs)…", actions::Action::OpenUrl),
                 ] {
                     if ui.button(label).clicked() {

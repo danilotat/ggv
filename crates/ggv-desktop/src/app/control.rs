@@ -29,7 +29,7 @@ pub const CAPABILITIES: &[&str] = &[
 /// (`open`, `session`, `queue`, `bookmarks`) do these with a path instead.
 fn needs_a_person(a: Action) -> bool {
     use Action::*;
-    matches!(a, AddBam | AddVcf | AddGenes | SetReference | SaveSession | OpenSession | ExportPng | Report | ExportBookmarks | QueueOpen | Palette | GoToLocus)
+    matches!(a, AddBam | AddVcf | AddGenes | AddSignals | SetReference | SaveSession | OpenSession | ExportPng | Report | ExportBookmarks | QueueOpen | Palette | GoToLocus)
 }
 
 fn snake(debug: &str) -> String {

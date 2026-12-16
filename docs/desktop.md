@@ -573,7 +573,7 @@ track's filters, so they agree with `ggv query junctions`.
 ## Signal tracks
 
 bigWig (`.bw`), bedGraph (`.bedGraph`, `.bg`, gzipped too) and SEG (`.seg`, copy number) open
-like any other file (command line, drag and drop, or MCP `open`). Signals draw as a bar chart
+like any other file (**Open > Signals…**, command line, drag and drop, or MCP `open`). Signals draw as a bar chart
 scaled to the values in view (negative values below the zero line); SEG files draw one heatmap
 row per sample, blue for loss and red for gain (log2 ratios, full colour at ±1.5). Hover for the
 value. bigWig files are read through their index, from the coarsest zoom level at most an eighth
