@@ -11,6 +11,8 @@ use crate::theme;
 
 /// Small text: a card's kind, a section's title, a pill, a chip.
 const SMALL: f32 = 10.5;
+/// A section title's size.
+const SECTION_TITLE: f32 = 12.0;
 /// A section's title row.
 const SECTION_H: f32 = 18.0;
 /// The most characters of a chip's value shown; the rest is on its hover.
@@ -66,12 +68,12 @@ impl Pill {
 
 /// A small uppercase label (a card's kind, a section's title): Inter SemiBold, spaced out a
 /// little, as Spindle sets them.
-fn caps(text: &str, color: Color32) -> egui::text::LayoutJob {
+fn caps(text: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &text.to_uppercase(),
         0.0,
-        egui::TextFormat { font_id: FontId::new(SMALL, crate::fonts::semibold()), color, extra_letter_spacing: SMALL * crate::fonts::CAPS_TRACKING, ..Default::default() },
+        egui::TextFormat { font_id: FontId::new(size, crate::fonts::semibold()), color, extra_letter_spacing: size * crate::fonts::CAPS_TRACKING, ..Default::default() },
     );
     job
 }
@@ -116,7 +118,7 @@ pub fn card<R>(ui: &mut Ui, kind: &str, pills: &[Pill], headline: &str, add: imp
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.label(caps(kind, p.text_muted));
+                ui.label(caps(kind, SMALL, p.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for x in pills.iter().rev() {
@@ -157,7 +159,7 @@ pub enum Fold {
     Above(usize),
 }
 
-/// A section: its `title` small and muted, `count` on the right; folded or not (see [`Fold`]),
+/// A section: its `title` in caps a step above the card's (it heads the rows below), `count` on the right; folded or not (see [`Fold`]),
 /// remembered per title (and per long or short, so a long one folded stays folded while a
 /// short one stays open). Returns `add`'s result while open.
 pub fn section<R>(ui: &mut Ui, title: &str, count: Option<usize>, fold: Fold, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -175,7 +177,7 @@ pub fn section<R>(ui: &mut Ui, title: &str, count: Option<usize>, fold: Fold, ad
     }
     let open = !foldable || state.is_open();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, foldable, format!("{title}{}", if open { "" } else { " (folded)" })));
-    let ink = if foldable && resp.hovered() { p.text } else { p.text_muted };
+    let ink = if foldable && resp.hovered() { p.accent } else { p.text };
     let painter = ui.painter();
     let mut x = rect.left();
     if foldable {
@@ -185,7 +187,7 @@ pub fn section<R>(ui: &mut Ui, title: &str, count: Option<usize>, fold: Fold, ad
         painter.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
         x += 12.0;
     }
-    let galley = ui.fonts_mut(|f| f.layout_job(caps(title, ink)));
+    let galley = ui.fonts_mut(|f| f.layout_job(caps(title, SECTION_TITLE, ink)));
     painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
     if let Some(n) = count {
         painter.text(rect.right_center(), egui::Align2::RIGHT_CENTER, n.to_string(), mono(SMALL), p.text_muted);
