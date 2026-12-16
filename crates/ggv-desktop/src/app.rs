@@ -2095,6 +2095,8 @@ impl App {
             max_read_window: read_window() + SPAN_SLACK,
             max_coverage_window: COVERAGE_WINDOW,
             max_coverage_bytes: COVERAGE_BYTES,
+            // Remote files: wide views read nothing, depth comes from the index (as Spindle).
+            remote_index_coverage: true,
             // The app packs reads itself (sorting, grouping) on the loader thread.
             max_rows: 0,
             // As IGV: at most 100 reads drawn per 50 bp of start positions. Coverage and every

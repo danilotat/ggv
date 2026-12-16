@@ -41,6 +41,10 @@ pub struct ViewOptions {
     /// in the region; denser regions get depth estimated from the index, so a wide view of
     /// deep data (or of a remote file) reads a bounded amount. Default: no limit.
     pub max_coverage_bytes: f64,
+    /// For a remote file, regions too wide to load reads read nothing: depth is estimated
+    /// from the index alone ([`ggv_io::BamFile::index_coverage`]), as Spindle does, instead
+    /// of counted or calibrated on records (each read of which is a round trip). Default off.
+    pub remote_index_coverage: bool,
     /// Rows beyond this are dropped and counted in [`Packed::hidden_reads`]. Default 100.
     pub max_rows: usize,
     /// Minimum gap between reads in one row, in bases. Default 2.
@@ -83,6 +87,7 @@ impl Default for ViewOptions {
             max_read_window: 100_000,
             max_coverage_window: 5_000_000,
             max_coverage_bytes: f64::INFINITY,
+            remote_index_coverage: false,
             max_rows: 100,
             min_gap: 2,
             tag: None,
@@ -255,6 +260,13 @@ pub fn load_view(
             reads_left_out,
             contig_names: bam.contigs().iter().map(|c| c.name.as_str().into()).collect(),
         });
+    }
+
+    if opts.remote_index_coverage && bam.is_remote() {
+        let coverage = bam
+            .index_coverage(&region.contig)
+            .map_or(Coverage::Unavailable, |(window, depth)| Coverage::Estimated(resample(&depth, window, region, opts.bins)));
+        return Ok(ViewData { region: region.clone(), reference, coverage, reads: None, read_counts: counts, label, downsampled: Vec::new(), reads_left_out: 0, contig_names: Default::default() });
     }
 
     let countable = len <= opts.max_coverage_window;

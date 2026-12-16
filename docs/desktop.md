@@ -296,7 +296,13 @@ times with it loaded: about 1 ms across all of chr17, 0.4 ms at 2 Mb, and unchan
   the index can't see MAPQ. Zoom in (or use `ggv query summary`) for counted depth. Views up to
   5 Mb are estimated the same way when the index places more than 16 MB of alignments in the
   loaded span (deep data: past a few hundred kb on 30x short reads), so a coverage-only view
-  never reads more than that, which matters most for remote files.
+  never reads more than that.
+- **Remote files** (a URL) are lazier still, as in Spindle: a view too wide for reads reads
+  nothing from the file at all. Depth comes from the index alone, each window's compressed bytes
+  divided by the bytes per base measured on the file's first 48 records when it is opened
+  (CRAM: 0.22 bytes per base), with no calibration on samples (each sample would be a round trip
+  to the server). It is rougher than the local estimate (on the bundled HG002 slice, 28x against
+  27.5x counted; single windows in repeats can be far off), and instant at any width.
 
 **Beyond IGV** — everything below is also in the **command palette** (Ctrl+K), and `?` lists
 every shortcut:

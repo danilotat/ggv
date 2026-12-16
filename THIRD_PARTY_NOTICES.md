@@ -21,6 +21,12 @@ EMBL-EBI; RefSeq and Ensembl transcript ids with their MANE Select / MANE Plus C
 `crates/ggv-annot/data/mane-grch38-v1.5.tsv.gz`), used to pick each gene's main transcript. MANE is
 a public-domain resource from NCBI and EMBL-EBI (https://www.ncbi.nlm.nih.gov/refseq/MANE/).
 
+Code: the depth estimated from a BAM or CRAM index alone (`BamFile::index_coverage` and the
+functions it uses in `crates/ggv-io/src/bam_file.rs`) is ported from Spindle
+(https://github.com/google/spindle, `src/bam.rs` and `src/cram.rs`), Copyright 2026 Google LLC,
+Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0); modified (rewritten for pasta's
+index types, CSI added).
+
 Regenerate this file with `cargo tree -e normal -p ggv-desktop -p ggv-cli --prefix none --format "{p}|{l}|{r}"`
 whenever dependencies change.
 
