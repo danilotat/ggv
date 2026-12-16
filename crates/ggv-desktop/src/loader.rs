@@ -127,15 +127,35 @@ fn lock(active: &Mutex<Option<Active>>) -> std::sync::MutexGuard<'_, Option<Acti
     active.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A loader's files, opened ([`Loader::open_files`]) and not yet handed to its worker.
+pub struct Opened {
+    bam_path: PathBuf,
+    bam: BamFile,
+    reference: Option<ReferenceFasta>,
+    whole: Option<ggv_query::ReadReference>,
+}
+
 impl Loader {
     /// Opens the files on the calling thread (so errors surface immediately), then hands them
     /// to a worker thread.
     pub fn spawn(bam_path: PathBuf, reference_path: Option<PathBuf>, ctx: egui::Context) -> anyhow::Result<Self> {
+        Self::start(Self::open_files(bam_path, reference_path)?, ctx)
+    }
+
+    /// Opens the files without starting the worker. This blocks: for a URL it fetches the
+    /// header and the whole index (88 MB for a 70x BAM), so the app runs it on its own thread.
+    pub fn open_files(bam_path: PathBuf, reference_path: Option<PathBuf>) -> anyhow::Result<Opened> {
         let bam = BamFile::open_with_reference(&bam_path, reference_path.as_ref())?;
         let reference = reference_path.as_ref().map(ReferenceFasta::open).transpose()?;
         // Reference over whole reads, for reads that run past a query's own bases (a
         // `mismatches` filter, and mismatches drawn past a loaded span's edge).
         let whole = reference_path.map(ggv_query::ReadReference::from_path);
+        Ok(Opened { bam_path, bam, reference, whole })
+    }
+
+    /// Hands files opened by [`Self::open_files`] to a new worker thread.
+    pub fn start(opened: Opened, ctx: egui::Context) -> anyhow::Result<Self> {
+        let Opened { bam_path, bam, reference, whole } = opened;
         let contigs = bam.contigs().to_vec();
         let warning = bam.warning();
         let info = bam.info();

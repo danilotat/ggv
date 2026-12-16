@@ -118,6 +118,16 @@ pub(crate) struct OpenUrl {
     error: Option<String>,
 }
 
+/// An alignment file at a URL being opened on its own thread: its header and whole index come
+/// over the network (88 MB, 20 s for a 70x BAM), which froze the window while it opened.
+struct Opening {
+    id: u64,
+    path: PathBuf,
+    /// The reference it was opened with (opened again if the view's changes meanwhile).
+    reference: Option<PathBuf>,
+    rx: std::sync::mpsc::Receiver<anyhow::Result<crate::loader::Opened>>,
+}
+
 /// Binned depth loads for views up to this wide...
 const COVERAGE_WINDOW: u64 = 5_000_000;
 /// ...when the index places at most this much alignment data (compressed) in the span; denser
@@ -252,6 +262,8 @@ pub struct App {
     /// Built-in genomes and tracks being downloaded, and a genome to open once the window is up
     /// (`--genome`).
     downloads: Vec<genome::Download>,
+    /// Alignment files at URLs being opened, in the order asked for.
+    opening: Vec<Opening>,
     pending_genome: Option<String>,
     pending_tracks: Vec<String>,
     error: Option<String>,
@@ -528,6 +540,7 @@ impl App {
             stack_first: 0,
             row_bar_drag: None,
             downloads: Vec::new(),
+            opening: Vec::new(),
             pending_genome: args.genome.clone(),
             pending_tracks: args.tracks.clone(),
             error: None,
@@ -670,7 +683,8 @@ impl App {
     fn session(&self) -> Session {
         let mut s = Session {
             version: session::VERSION,
-            bams: self.tracks.iter().map(|t| t.loader.bam_path.clone()).collect(),
+            // Those still opening too, so a session saved meanwhile keeps them.
+            bams: self.tracks.iter().map(|t| t.loader.bam_path.clone()).chain(self.opening.iter().map(|o| o.path.clone())).collect(),
             vcfs: self.variants.iter().map(|v| v.path.clone()).collect(),
             genes: self.genes.iter().map(|g| g.path.clone()).collect(),
             signals: self.signals.iter().map(|s| s.path.clone()).collect(),
@@ -737,6 +751,8 @@ impl App {
         self.retired.extend(self.genes.iter().map(|g| g.id));
         self.retired.extend(self.variants.iter().map(|v| v.id));
         self.tracks.clear();
+        // Their threads finish on their own; what they open is dropped.
+        self.opening.clear();
         self.genes.clear();
         self.variants.clear();
         self.signals.clear();
@@ -1678,7 +1694,7 @@ impl App {
     fn add_tracks(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         let paths = self.existing(paths, workspace::OpenedAs::Alignments);
         crate::files::remember(&mut self.recent, &paths);
-        let open: Vec<PathBuf> = self.tracks.iter().map(|t| t.loader.bam_path.clone()).collect();
+        let open: Vec<PathBuf> = self.tracks.iter().map(|t| t.loader.bam_path.clone()).chain(self.opening.iter().map(|o| o.path.clone())).collect();
         let paths = self.not_open(paths, &open);
         if self.pending_reference.is_some() {
             // Opened once the reference they come with is indexed.
@@ -1694,6 +1710,10 @@ impl App {
         let mut errors = Vec::new();
         for path in paths {
             let id = gpu::new_slot();
+            if ggv_io::remote::is_remote(&path) {
+                self.start_opening(id, path, ctx);
+                continue;
+            }
             match Track::open(id, path.clone(), self.reference_path.clone(), ctx) {
                 // A file that opens but looks truncated is still shown, with its warning.
                 Ok(track) => self.tracks.push(track),
@@ -1704,6 +1724,69 @@ impl App {
         if opening {
             self.error = (!errors.is_empty()).then(|| errors.join("; "));
         }
+        self.tracks_added();
+    }
+
+    /// Opens the alignment file at URL `path` on its own thread, as track `id` once it is open
+    /// (see [`Self::poll_opening`]).
+    fn start_opening(&mut self, id: u64, path: PathBuf, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reference = self.reference_path.clone();
+        let (p, r, ctx) = (path.clone(), reference.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("ggv-open".into()).spawn(move || {
+            // Nobody listening: the workspace was replaced meanwhile.
+            if tx.send(crate::loader::Loader::open_files(p, r)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        match spawned {
+            Ok(_) => self.opening.push(Opening { id, path, reference, rx }),
+            Err(e) => self.error = Some(path_error(&path, format!("{e:#}"))),
+        }
+    }
+
+    /// Adds the alignment files at URLs that have finished opening as tracks, in the order
+    /// asked for, or says why one didn't open.
+    fn poll_opening(&mut self, ctx: &egui::Context) {
+        let mut added = false;
+        while let Some(first) = self.opening.first() {
+            let result = match first.rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("opening it stopped")),
+            };
+            let o = self.opening.remove(0);
+            if o.reference != self.reference_path {
+                // The reference changed while it opened: open it again on the new one, as the
+                // other tracks were.
+                self.start_opening(o.id, o.path, ctx);
+                continue;
+            }
+            match result.and_then(|opened| crate::loader::Loader::start(opened, ctx.clone())) {
+                Ok(loader) => {
+                    self.tracks.push(Track::from_loader(o.id, loader));
+                    added = true;
+                }
+                Err(e) => self.error = Some(path_error(&o.path, format!("{e:#}"))),
+            }
+        }
+        if added {
+            self.tracks_added();
+        }
+    }
+
+    /// Waits for the files at URLs being opened and adds them (tests: the app polls each frame).
+    #[cfg(test)]
+    pub(crate) fn finish_opening(&mut self, ctx: &egui::Context) {
+        let start = std::time::Instant::now();
+        while !self.opening.is_empty() && start.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.poll_opening(ctx);
+        }
+    }
+
+    /// After tracks were added: the first BAM defines the genome when nothing better did.
+    fn tracks_added(&mut self) {
         if self.contigs_from_annotation
             && let Some(first) = self.tracks.first()
         {
@@ -2522,13 +2605,14 @@ impl App {
             || self.requested_view.is_some_and(|(c, s, e)| c == self.contig && (s - vs).abs() < 1e-6 && (e - ve).abs() < 1e-6);
         // Nothing open and nothing on its way (the welcome screen) is a stable state too.
         let empty = self.tracks.is_empty() && self.genes.is_empty() && self.variants.is_empty() && self.signals.is_empty();
-        let coming = self.pending_genome.is_some() || self.pending_demo || !self.pending_tracks.is_empty() || !self.downloads.is_empty();
+        let coming = self.pending_genome.is_some() || self.pending_demo || !self.pending_tracks.is_empty() || !self.downloads.is_empty() || !self.opening.is_empty();
         !self.indexing.is_empty()
             || (empty && !coming && self.automation.is_some())
             || (!self.tracks.is_empty() || !self.genes.is_empty() || !self.variants.is_empty() || !self.signals.is_empty())
             && requested
             // A genome or track still downloading isn't on screen yet.
             && self.downloads.is_empty()
+            && self.opening.is_empty()
             && self.pending_genome.is_none()
             && self.signals.iter().all(|s| !s.is_loading())
             // A track that failed to load (a CRAM without its reference, a damaged file) has
@@ -2621,6 +2705,7 @@ impl App {
         }
         self.open_pending_tracks(ctx);
         self.poll_downloads(ctx);
+        self.poll_opening(ctx);
         // One row: where you are (back, forward, the locus box, zoom), then four menus, chips for
         // settings changed from their defaults (× resets one), then split, Evidence and commands.
         // The locus box is always wide enough for the whole locus and takes the room left over;
@@ -3075,6 +3160,11 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui, cpu: Option<f32>) {
         ui.horizontal(|ui| {
             self.download_status(ui);
+            for o in &self.opening {
+                ui.spinner();
+                ui.label(format!("Opening {}…", crate::files::display_name(&o.path)));
+                ui.separator();
+            }
             self.assembly_status(ui);
             self.notice_ui(ui);
             let dark = ui.visuals().dark_mode;

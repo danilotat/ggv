@@ -1199,6 +1199,8 @@ mod tests {
         let (mut shell, tx) = window(&ctx, Args { bams: vec![bam.clone()], ..Default::default() });
         let link = json!({"files": [{"file": url, "index": format!("{index_base}/renamed.bai")}], "merge": true, "locus": "chr20:31180000-31181000", "genome": null});
         command(&mut shell, &ctx, &tx, "link", link).0.unwrap();
+        // A file at a URL opens on its own thread (its index comes over the network).
+        shell.panes[0].finish_opening(&ctx);
         let s = shell.panes[0].current_session();
         assert_eq!(s.bams, vec![bam.clone(), PathBuf::from(&url)], "merged");
         assert!(s.locus.as_deref().is_some_and(|l| l.starts_with("chr20:31180")), "{:?}", s.locus);

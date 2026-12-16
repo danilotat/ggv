@@ -116,9 +116,14 @@ pub struct Track {
 
 impl Track {
     pub fn open(id: u64, bam: PathBuf, reference: Option<PathBuf>, ctx: &egui::Context) -> anyhow::Result<Self> {
-        Ok(Self {
+        Ok(Self::from_loader(id, Loader::spawn(bam, reference, ctx.clone())?))
+    }
+
+    /// A track over a loader already started (its files opened elsewhere).
+    pub fn from_loader(id: u64, loader: Loader) -> Self {
+        Self {
             id,
-            loader: Loader::spawn(bam, reference, ctx.clone())?,
+            loader,
             current: None,
             sv: None,
             requested: None,
@@ -138,7 +143,7 @@ impl Track {
             summary: None,
             summary_filter: None,
             summary_for: None,
-        })
+        }
     }
 
     /// The sample name from the file's read groups (`SM`), else the file name.
