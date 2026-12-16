@@ -14,6 +14,7 @@ mod inspector;
 mod locus_search;
 mod overview;
 mod palette;
+mod read_map;
 mod tool_window;
 mod tools;
 mod sv_view;

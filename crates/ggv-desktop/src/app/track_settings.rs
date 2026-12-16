@@ -26,6 +26,9 @@ pub(super) struct ReadDetails {
     pub path: PathBuf,
     pub read: AlignedRead,
     pub base: u64,
+    /// The usual insert sizes among the track's loaded reads when it opened (for the pair's
+    /// class: too large or small), worked out once.
+    pub bounds: Option<(u32, u32)>,
 }
 
 /// The Okabe–Ito colours (distinguishable with colour-vision deficiencies), in their usual order.
@@ -287,7 +290,8 @@ impl App {
     pub(super) fn open_read_details(&mut self, track: usize, read: AlignedRead, base: u64) {
         let Some(t) = self.tracks.get(track) else { return };
         self.selected_read = Some(read.name.clone());
-        self.read_details = Some(ReadDetails { path: t.loader.bam_path.clone(), read, base });
+        let bounds = t.current.as_ref().and_then(|c| c.view.reads.as_ref()).and_then(|(reads, _)| ggv_layout::classify::insert_bounds(reads));
+        self.read_details = Some(ReadDetails { path: t.loader.bam_path.clone(), read, base, bounds });
     }
 
     /// The palette's "Read details": the selected read (clicked, found or gone to), as loaded.
@@ -350,6 +354,11 @@ impl App {
                     }
                 });
                 ui.spacing_mut().item_spacing.y = 6.0;
+                details::section(ui, "Read map", None, details::Fold::Never, |ui| {
+                    if let Some(at) = super::read_map::show(ui, read, &contig, &contigs, d.bounds) {
+                        go = Some(at);
+                    }
+                });
                 details::kv(ui, "Locus", &format!("{contig}:{}-{}", commas(read.start + 1), commas(read.end)));
                 details::kv(ui, "Strand", if read.reverse { "−" } else { "+" });
                 details::kv(ui, "MAPQ", &read.mapq.to_string());

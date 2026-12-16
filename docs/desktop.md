@@ -261,7 +261,11 @@ times with it loaded: about 1 ms across all of chr17, 0.4 ms at 2 Mb, and unchan
   **View → Assembly and reference…** explains each file's build and every disagreement before
   mismatch colours or consequence labels are trusted. Custom assemblies are simply "unknown".
 - **Read details** has the same layout as a variant's: a card with the read name, strand, MAPQ
-  and its duplicate/QC-fail/secondary/supplementary flags as pills; rows for place, flags (named
+  and its duplicate/QC-fail/secondary/supplementary flags as pills; a **Read map** of the
+  template (the read with its strand tip, its soft clips as dashed boxes with their lengths, its
+  mate with the TLEN line between them, and split parts from `SA` on a lane below, to scale, or
+  past a `//` break when on another contig or far away; click the mate or a part to go there)
+  under the pair's class (proper pair, orientation, insert size against the reads in view); rows for place, flags (named
   on hover), what it has at the clicked base, differences, clips, HP, RG and modifications; and
   sections for its mate and its split parts (folded above 6).
 - **Mates and split reads**: right-click a read → **Read details** for **Go to mate** and **Go to
