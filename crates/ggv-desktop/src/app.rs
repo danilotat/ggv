@@ -4187,7 +4187,11 @@ impl App {
             header.push_str(&format!("  ·  error: {e}"));
         }
         let right = self.header_rows(painter, section, Hit::Track(i));
-        self.header_title(painter, section, Hit::Track(i), header, right);
+        let right = self.reads_in_view_pill(painter, section, i, right);
+        let title = self.header_title(painter, section, Hit::Track(i), header, right);
+        if let Some(cur) = &t.current {
+            self.color_legend(painter, section, Hit::Track(i), cur.style, title.right() + 14.0, right);
+        }
         self.header_buttons(painter, section, Hit::Track(i));
 
         let Some(cur) = &t.current else { return };
@@ -4277,7 +4281,9 @@ impl App {
             }
         }
 
-        // The selected read's alignments (mate, split parts), outlined wherever they are loaded.
+        // The selected read's alignments (mate, split parts), outlined wherever they are loaded,
+        // the first one on screen labelled with its name and MAPQ (drawn last, over letters).
+        let mut chip: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
         if !self.sv_view.active && let Some(name) = &self.selected_read {
             let first = (t.scroll_y / rl.pitch).floor() as usize;
             let last = (((t.scroll_y + reads_rect.height()) / rl.pitch).ceil() as usize).min(packed.rows.len());
@@ -4292,12 +4298,22 @@ impl App {
                         Stroke::new(2.0, Color32::from_rgb(255, 140, 0)),
                         egui::StrokeKind::Outside,
                     );
+                    if chip.is_none() {
+                        let galley = rp.layout_no_wrap(format!("{} · MAPQ {}", read.name, read.mapq), FontId::monospace(10.0), self.pal().text);
+                        let size = galley.size() + Vec2::new(10.0, 4.0);
+                        // Above the read, or below it when there is no room above.
+                        let above = y - 3.0 - size.y;
+                        let cy = if above >= reads_rect.top() { above } else { y + rl.row_h + 3.0 };
+                        let cx = x0.max(reads_rect.left() + 2.0).min(reads_rect.right() - size.x - 2.0);
+                        chip = Some((Rect::from_min_size(Pos2::new(cx, cy), size), galley));
+                    }
                 }
             }
         }
 
         // Letters and deletion labels for the visible rows only.
         if rl.row_h < 9.0 {
+            self.selected_chip(&rp, chip);
             return;
         }
         let first_row = (t.scroll_y / rl.pitch).floor() as usize;
@@ -4341,6 +4357,64 @@ impl App {
                     }
                 }
             }
+        }
+        self.selected_chip(&rp, chip);
+    }
+
+    /// The selected read's label: its name and MAPQ in a chip edged in the selection's orange.
+    fn selected_chip(&self, painter: &egui::Painter, chip: Option<(Rect, std::sync::Arc<egui::Galley>)>) {
+        let Some((rect, galley)) = chip else { return };
+        painter.rect(rect, 3.0, self.pal().label_bg, Stroke::new(1.0, Color32::from_rgb(255, 140, 0)), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(5.0, 2.0), galley, self.pal().text);
+    }
+
+    /// "1,861 reads in view" in a pill at the right of an alignment track's header, before
+    /// `right`, while reads are on screen (and the header has room). Returns where the title must
+    /// end.
+    fn reads_in_view_pill(&self, painter: &egui::Painter, section: Rect, i: usize, right: f32) -> f32 {
+        let t = &self.tracks[i];
+        let Some(cur) = &t.current else { return right };
+        let Some((reads, _)) = &cur.view.reads else { return right };
+        let (vs, ve) = self.visible();
+        let n: usize = t.displayed_pack(cur).rows.iter().map(|row| visible_in_row(reads, row, vs, ve).count()).sum();
+        if n == 0 {
+            return right;
+        }
+        let muted = self.header_ink(Hit::Track(i)).muted;
+        let noun = if n == 1 { "read" } else { "reads" };
+        let galley = painter.layout_no_wrap(format!("{} {noun} in view", commas(n as u64)), FontId::monospace(10.0), muted);
+        let size = galley.size() + Vec2::new(12.0, 4.0);
+        if right - size.x < section.left() + 160.0 {
+            return right;
+        }
+        let rect = Rect::from_min_size(Pos2::new(right - size.x, section.top() + HEADER_H / 2.0 - size.y / 2.0), size);
+        painter.rect(rect, 3.0, self.pal().bg, Stroke::new(1.0, self.pal().rule), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(6.0, 2.0), galley, muted);
+        rect.left() - 10.0
+    }
+
+    /// What the reads' colours mean (see [`tracks::legend`]), after the header's title from
+    /// `left`, when it fits before `right`.
+    fn color_legend(&self, painter: &egui::Painter, section: Rect, hit: Hit, style: tracks::Style, left: f32, right: f32) {
+        let items = tracks::legend(style.color, style.dark);
+        if items.is_empty() {
+            return;
+        }
+        let muted = self.header_ink(hit).muted;
+        let font = FontId::proportional(11.0);
+        let items: Vec<_> = items.into_iter().map(|(label, rgb)| (painter.layout_no_wrap(label.to_owned(), font.clone(), muted), rgb)).collect();
+        let total: f32 = items.iter().map(|(g, _)| 12.0 + g.size().x + 10.0).sum();
+        if left + total > right {
+            return;
+        }
+        let mid = section.top() + HEADER_H / 2.0;
+        let mut x = left;
+        for (galley, [r, g, b]) in items {
+            painter.rect_filled(Rect::from_center_size(Pos2::new(x + 4.0, mid), Vec2::splat(8.0)), 2.0, Color32::from_rgb(r, g, b));
+            x += 12.0;
+            let w = galley.size().x;
+            painter.galley(Pos2::new(x, mid - galley.size().y / 2.0), galley, muted);
+            x += w + 10.0;
         }
     }
 

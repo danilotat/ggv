@@ -91,7 +91,10 @@ header when a file lacks the contig.
   pixel's gap before the next read on its row. Insertions are purple I-beams; deletions a thin
   line with ticks at both ends (their length on them when there is room). On the dark theme
   reads are dark slate and the bases (mismatches, coverage, reference) a brighter set, so the
-  marks stand out rather than the reads; the light theme keeps IGV's colours.
+  marks stand out rather than the reads; the light theme keeps IGV's colours. When reads are
+  coloured (strand, haplotype, insert size, base mods) the track header shows what each colour
+  means, and on its right how many reads are in view. The selected read is outlined in orange
+  and labelled with its name and MAPQ.
 - Copy a read name or position from the right-click menu. Read tooltips (and **Read details**)
   add HP, RG, insert size and mate position.
 - Startup flags: `--color` (`strand`, `haplotype`, `insert-size`, `base-mods`), `--group`,

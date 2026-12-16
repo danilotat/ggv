@@ -339,6 +339,25 @@ fn solid([r, g, b]: [u8; 3]) -> u32 {
     rgba(r, g, b, 255)
 }
 
+/// What a colouring's colours mean, for the track header: (label, colour) pairs, as reads are
+/// drawn with them; empty when reads are all one colour.
+pub fn legend(color: ColorBy, dark: bool) -> Vec<(&'static str, [u8; 3])> {
+    let k = ink(dark);
+    match color {
+        ColorBy::Strand => vec![("Forward", k.strand[0]), ("Reverse", k.strand[1])],
+        ColorBy::Haplotype => vec![("HP:1", k.haplotype[0]), ("HP:2", k.haplotype[1]), ("Other HP", k.haplotype[2]), ("Unphased", k.read)],
+        ColorBy::InsertSize => vec![("Too large", k.pair[4]), ("Too small", k.pair[5]), ("Other contig", k.pair[0]), ("RL", k.pair[1]), ("LL", k.pair[2]), ("RR", k.pair[3])],
+        ColorBy::BaseMods => {
+            let c = |l: u8| {
+                let v = mod_color(l).to_le_bytes();
+                [v[0], v[1], v[2]]
+            };
+            vec![("Modified", c(255)), ("Unmodified", c(0))]
+        }
+        ColorBy::None | ColorBy::Tag(_) => Vec::new(),
+    }
+}
+
 /// IGV shades mismatches by base quality: faint below 5, solid from 20.
 pub fn quality_alpha(q: u8) -> u8 {
     match q {
