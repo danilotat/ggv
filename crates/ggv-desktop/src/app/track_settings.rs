@@ -3,7 +3,9 @@
 //! junctions), copying the view, and managing the track (filter, move, collapse, close).
 //!
 //! Also the read details window ("Read details" in the right-click menu, or the palette for the
-//! selected read): the read's summary and what to do with it (copy, go to its mate or parts).
+//! selected read): the read's summary, laid out with the parts every details window shares
+//! (`details.rs`: a card, rows, sections), and what to do with it (copy, go to its mate or
+//! parts).
 
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ use super::{
     AlignedRead, App, Hit, Layout,
     actions::Action,
     arrange::{self, Key},
+    details::{self, Pill, Tone},
 };
 use crate::{theme, util::commas};
 
@@ -319,8 +322,11 @@ impl App {
             return;
         };
         let read = &d.read;
-        let lines = self.read_lines(i, read, d.base);
-        let contigs: Vec<String> = self.tracks[i].contigs().iter().map(|c| c.name.clone()).collect();
+        let t = &self.tracks[i];
+        let track = t.short_label();
+        let contig = t.current.as_ref().map_or_else(String::new, |c| c.view.region.contig.clone());
+        let at_base = self.read_at_base(i, read, d.base);
+        let contigs: Vec<String> = t.contigs().iter().map(|c| c.name.clone()).collect();
         let mut open = true;
         let mut copy = None;
         let mut go: Option<(String, u64)> = None;
@@ -331,11 +337,8 @@ impl App {
             .placed(spot, self.pane_settled())
             .default_width(420.0)
             .show(ctx, &mut open, |ui| {
-                for l in &lines {
-                    ui.add(egui::Label::new(egui::RichText::new(l).monospace()).wrap());
-                }
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
+                details::card(ui, &format!("Read · {track}"), &read_pills(read), &read.name, |_| ());
+                details::actions(ui, |ui| {
                     if ui.button("Copy name").clicked() {
                         ui.ctx().copy_text(read.name.clone());
                     }
@@ -346,34 +349,75 @@ impl App {
                         copy = Some(false);
                     }
                 });
-                if let Some(m) = read.mate
-                    && m.pos >= 0 && m.contig_id >= 0
-                    && let Some(c) = contigs.get(m.contig_id as usize)
-                {
-                    let at = (c.clone(), m.pos.max(0) as u64);
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("Go to mate  {c}:{}", commas(at.1 + 1))).clicked() {
-                            go = Some(at.clone());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                details::kv(ui, "Locus", &format!("{contig}:{}-{}", commas(read.start + 1), commas(read.end)));
+                details::kv(ui, "Strand", if read.reverse { "−" } else { "+" });
+                details::kv(ui, "MAPQ", &read.mapq.to_string());
+                let (label, _) = details::kv(ui, "Flags", &format!("0x{:x}", read.flags));
+                let names = flag_names(read.flags);
+                if !names.is_empty() {
+                    label.on_hover_text(names.join(", "));
+                }
+                details::kv(ui, &format!("At {}", commas(d.base + 1)), &at_base);
+                details::kv(ui, "Differences", &format!("{} mismatches · {} del · {} ins", read.mismatches.len(), read.deletions.len(), read.insertions.len()));
+                details::kv(ui, "Soft clips", &format!("{} / {}", read.soft_clip_left, read.soft_clip_right));
+                if let Some(hp) = read.haplotype {
+                    details::kv(ui, "Haplotype (HP)", &hp.to_string());
+                }
+                if let Some(rg) = &read.read_group {
+                    details::kv(ui, "Read group (RG)", rg);
+                }
+                if let Some(mods) = super::mods_summary(read) {
+                    details::kv(ui, "Modifications", &mods);
+                }
+                if let Some(m) = read.mate {
+                    details::section(ui, "Mate", None, details::Fold::Never, |ui| {
+                        let mapped = m.pos >= 0 && m.contig_id >= 0;
+                        let place = contigs.get(m.contig_id.max(0) as usize).filter(|_| mapped);
+                        match place {
+                            Some(c) => {
+                                details::kv(ui, "Locus", &format!("{c}:{}  ({})", commas(m.pos.max(0) as u64 + 1), if m.reverse { "−" } else { "+" }));
+                            }
+                            None => {
+                                details::kv(ui, "Locus", "unmapped");
+                            }
                         }
-                        if ui.button("View mate in split screen").on_hover_text("Open a pane beside this one at the mate, the read selected in both").clicked() {
-                            beside = Some(at.clone());
+                        if m.same_contig {
+                            details::kv(ui, "Insert size", &read.template_length.to_string());
                         }
-                        if ui.button("Open in SV View").on_hover_text(if m.reverse { "Mapped mate (−)" } else { "Mapped mate (+)" }).clicked() {
-                            in_sv = Some(at.clone());
+                        if let Some(c) = place {
+                            let at = (c.clone(), m.pos.max(0) as u64);
+                            details::actions(ui, |ui| {
+                                if ui.button("Go to mate").clicked() {
+                                    go = Some(at.clone());
+                                }
+                                if ui.button("In split screen").on_hover_text("Open a pane beside this one at the mate, the read selected in both").clicked() {
+                                    beside = Some(at.clone());
+                                }
+                                if ui.button("Open in SV View").on_hover_text(if m.reverse { "Mapped mate (−)" } else { "Mapped mate (+)" }).clicked() {
+                                    in_sv = Some(at.clone());
+                                }
+                            });
                         }
                     });
                 }
-                for sa in &read.supplementary {
-                    let label = format!("Go to split part  {}:{} ({}, MAPQ {})", sa.contig, commas(sa.pos + 1), if sa.reverse { "−" } else { "+" }, sa.mapq);
-                    ui.horizontal(|ui| {
-                        if ui.button(label).clicked() {
-                            go = Some((sa.contig.clone(), sa.pos));
-                        }
-                        if ui.button("In split screen").on_hover_text("Open a pane beside this one at this part, the read selected in both").clicked() {
-                            beside = Some((sa.contig.clone(), sa.pos));
-                        }
-                        if ui.button("Open in SV View").clicked() {
-                            in_sv = Some((sa.contig.clone(), sa.pos));
+                if !read.supplementary.is_empty() {
+                    details::section(ui, "Split parts", Some(read.supplementary.len()), details::Fold::Above(SPLIT_PARTS_SHOWN), |ui| {
+                        for (n, sa) in read.supplementary.iter().enumerate() {
+                            details::kv(ui, &format!("Part {}", n + 1), &format!("{}:{}  ({}) · MAPQ {}", sa.contig, commas(sa.pos + 1), if sa.reverse { "−" } else { "+" }, sa.mapq))
+                                .1
+                                .on_hover_text(&sa.cigar);
+                            details::actions(ui, |ui| {
+                                if ui.button("Go to part").clicked() {
+                                    go = Some((sa.contig.clone(), sa.pos));
+                                }
+                                if ui.button("In split screen").on_hover_text("Open a pane beside this one at this part, the read selected in both").clicked() {
+                                    beside = Some((sa.contig.clone(), sa.pos));
+                                }
+                                if ui.button("Open in SV View").clicked() {
+                                    in_sv = Some((sa.contig.clone(), sa.pos));
+                                }
+                            });
                         }
                     });
                 }
@@ -397,6 +441,43 @@ impl App {
             self.read_details = None;
         }
     }
+}
+
+/// Split parts listed before their section opens folded.
+const SPLIT_PARTS_SHOWN: usize = 6;
+
+/// A read's card pills: its strand and MAPQ (amber at 0: placed at random among equal
+/// matches), and the flags that change how it counts (duplicate and QC fail in colour).
+fn read_pills(r: &AlignedRead) -> Vec<Pill> {
+    let mut out = vec![
+        Pill::new(if r.reverse { "−" } else { "+" }, Tone::Neutral).hover("Strand"),
+        Pill::new(format!("MAPQ {}", r.mapq), if r.mapq == 0 { Tone::Warn } else { Tone::Neutral }).hover("Mapping quality"),
+    ];
+    for (bit, name, tone) in [(0x400, "duplicate", Tone::Warn), (0x200, "QC fail", Tone::Bad), (0x100, "secondary", Tone::Neutral), (0x800, "supplementary", Tone::Neutral)] {
+        if r.flags & bit != 0 {
+            out.push(Pill::new(name, tone).hover(format!("Flag 0x{bit:x}")));
+        }
+    }
+    out
+}
+
+/// The SAM flag bits set in `flags`, by name.
+fn flag_names(flags: u16) -> Vec<&'static str> {
+    const NAMES: [&str; 12] = [
+        "paired",
+        "proper pair",
+        "unmapped",
+        "mate unmapped",
+        "reverse",
+        "mate reverse",
+        "first in pair",
+        "second in pair",
+        "secondary",
+        "QC fail",
+        "duplicate",
+        "supplementary",
+    ];
+    NAMES.iter().enumerate().filter(|(b, _)| flags & (1 << b) != 0).map(|(_, n)| *n).collect()
 }
 
 /// The track whose header gear `p` is on.

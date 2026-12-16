@@ -252,8 +252,12 @@ times with it loaded: about 1 ms across all of chr17, 0.4 ms at 2 Mb, and unchan
   hg38 genes, a VCF called on another reference) the label becomes **Assembly mismatch**, and
   **View → Assembly and reference…** explains each file's build and every disagreement before
   mismatch colours or consequence labels are trusted. Custom assemblies are simply "unknown".
+- **Read details** has the same layout as a variant's: a card with the read name, strand, MAPQ
+  and its duplicate/QC-fail/secondary/supplementary flags as pills; rows for place, flags (named
+  on hover), what it has at the clicked base, differences, clips, HP, RG and modifications; and
+  sections for its mate and its split parts (folded above 6).
 - **Mates and split reads**: right-click a read → **Read details** for **Go to mate** and **Go to
-  split part** (from `SA`), which jump there (across chromosomes) and outline it; tooltips list both.
+  part** (from `SA`), which jump there (across chromosomes) and outline it; tooltips list both.
   **View mate in split screen** (and **In split screen** beside each split part) opens a pane
   beside the current one at the mate instead, the read selected and outlined in both. **Find read
   by name** offers the same for the read it finds.

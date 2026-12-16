@@ -4421,13 +4421,11 @@ impl App {
         show_tooltip(response, lines);
     }
 
-    /// A read's summary, as its hover and its details window show it: name and track, place,
-    /// MAPQ and flags, differences, what it has at `base`, and its mate, tags and mods.
-    pub(super) fn read_lines(&self, i: usize, r: &AlignedRead, base: u64) -> Vec<String> {
-        let t = &self.tracks[i];
-        let has_ref = t.current.as_ref().is_some_and(|c| c.view.reference.is_some());
-        let contig = t.current.as_ref().map_or("", |c| c.view.region.contig.as_str());
-        let at_base = if let Some(m) = r.mismatches.iter().find(|m| m.pos == base) {
+    /// What read `r` has at `base`: a mismatch (and its quality), a deletion or skip, a
+    /// modification, or that it matches (or, without a reference, is aligned).
+    pub(super) fn read_at_base(&self, i: usize, r: &AlignedRead, base: u64) -> String {
+        let has_ref = self.tracks[i].current.as_ref().is_some_and(|c| c.view.reference.is_some());
+        if let Some(m) = r.mismatches.iter().find(|m| m.pos == base) {
             format!("{} (Q{}) vs ref", m.base as char, m.quality)
         } else if r.deletions.iter().any(|d| (d.pos..d.pos + u64::from(d.len)).contains(&base)) {
             "deleted".to_owned()
@@ -4439,7 +4437,15 @@ impl App {
             "matches ref".to_owned()
         } else {
             "aligned".to_owned()
-        };
+        }
+    }
+
+    /// A read's summary, as its hover shows it: name and track, place,
+    /// MAPQ and flags, differences, what it has at `base`, and its mate, tags and mods.
+    pub(super) fn read_lines(&self, i: usize, r: &AlignedRead, base: u64) -> Vec<String> {
+        let t = &self.tracks[i];
+        let contig = t.current.as_ref().map_or("", |c| c.view.region.contig.as_str());
+        let at_base = self.read_at_base(i, r, base);
         vec![
             format!("{}  [{}]", r.name, t.short_label()),
             format!("{contig}:{}-{}  {}", commas(r.start + 1), commas(r.end), if r.reverse { "(−)" } else { "(+)" }),
@@ -5062,22 +5068,29 @@ fn read_extras(r: &AlignedRead) -> String {
             parts.push("mate on another contig".to_owned());
         }
     }
-    if !r.mods.is_empty() {
-        // Calls per code, with how many are likely modified (> 50%).
-        let mut codes: Vec<(u8, usize, usize)> = Vec::new();
-        for m in &r.mods {
-            match codes.iter_mut().find(|c| c.0 == m.code) {
-                Some(c) => {
-                    c.1 += 1;
-                    c.2 += usize::from(m.prob >= 128);
-                }
-                None => codes.push((m.code, 1, usize::from(m.prob >= 128))),
-            }
-        }
-        let list: Vec<String> = codes.iter().map(|(c, n, hi)| format!("{}: {hi}/{n} called", *c as char)).collect();
-        parts.push(format!("mods {}", list.join(", ")));
+    if let Some(mods) = mods_summary(r) {
+        parts.push(format!("mods {mods}"));
     }
     if parts.is_empty() { "unpaired, no HP/RG".to_owned() } else { parts.join(" · ") }
+}
+
+/// A read's base-modification calls per code, with how many are likely modified (> 50%):
+/// `m: 12/30 called`; `None` without any.
+pub(super) fn mods_summary(r: &AlignedRead) -> Option<String> {
+    if r.mods.is_empty() {
+        return None;
+    }
+    let mut codes: Vec<(u8, usize, usize)> = Vec::new();
+    for m in &r.mods {
+        match codes.iter_mut().find(|c| c.0 == m.code) {
+            Some(c) => {
+                c.1 += 1;
+                c.2 += usize::from(m.prob >= 128);
+            }
+            None => codes.push((m.code, 1, usize::from(m.prob >= 128))),
+        }
+    }
+    Some(codes.iter().map(|(c, n, hi)| format!("{}: {hi}/{n} called", *c as char)).collect::<Vec<_>>().join(", "))
 }
 
 
