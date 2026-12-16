@@ -31,7 +31,7 @@ Crate layering (dependencies point downward):
 
 ```
 ggv-model    Loci/regions/contigs; no I/O (kept WASM-buildable)
-ggv-io       Indexed BAM/CRAM/FASTA/2bit/VCF/BCF/bigWig via pasta; locus resolution (chr7<->7, chrM<->MT);
+ggv-io       Indexed BAM/CRAM/FASTA/2bit/VCF/BCF via pasta, bigWig via the `bigwig` crate; locus resolution (chr7<->7, chrM<->MT);
              built-in genomes + demo download/cache; the attach protocol (attach.rs)
 ggv-query    pileup (per position) and summarize (per region) engines, no rendering
 ggv-annot    GTF/GFF3/BED transcripts, interval index, gene search, coding.rs (HGVS consequences), MANE table

@@ -1,7 +1,7 @@
 # Third-party notices
 
 GGV is MIT-licensed (see [LICENSE](LICENSE)). Its release binaries (`ggv`, `ggv-desktop`) include the
-open-source crates below (191 in all), each under its own license as its authors publish it.
+open-source crates below (192 in all), each under its own license as its authors publish it.
 Every license here is permissive; where a crate offers a choice (for example `MIT OR Apache-2.0`, or
 `Apache-2.0 OR GPL-2.0-only`), GGV uses it under the permissive option. The full license texts are in
 each crate's repository and in its package on crates.io.
@@ -30,7 +30,7 @@ whenever dependencies change.
 |---|---|
 | MIT OR Apache-2.0 | 113 |
 | Apache-2.0 OR MIT | 18 |
-| MIT | 14 |
+| MIT | 15 |
 | MIT/Apache-2.0 | 9 |
 | Apache-2.0 | 7 |
 | MIT OR Apache-2.0 OR Zlib | 3 |
@@ -73,6 +73,7 @@ whenever dependencies change.
 | arrayref | 0.3.9 | BSD-2-Clause | [github.com/droundy/arrayref](https://github.com/droundy/arrayref) |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 | [github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 | [github.com/ash-rs/ash](https://github.com/ash-rs/ash) |
+| bigwig | 0.1.0 | MIT | [github.com/fulcrumgenomics/bigwig-rs](https://github.com/fulcrumgenomics/bigwig-rs) |
 | bit-set | 0.10.0 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-set](https://github.com/contain-rs/bit-set) |
 | bit-vec | 0.10.1 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |
