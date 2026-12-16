@@ -134,11 +134,16 @@ the top, as in IGV: a site row (red for the alt allele fraction, from INFO/AF or
 faded when FILTER is not PASS) and a genotype row per sample (grey hom-ref, blue het, cyan
 hom-alt, pale no-call). Hover a site for position, type, REF/ALT, QUAL, FILTER, AF, genotype
 counts and INFO; hover a sample row for its GT, DP, GQ and AD. Click a site for its details,
-in a window beside it: the alleles and type, position and file, ID, QUAL and FILTER; ClinVar's
-summary for ClinVar records; what it does to the genes open here (gene, transcript, HGVS,
-consequence in columns); a Samples table of every FORMAT key; and every INFO field. All
-values are exactly as the file writes them, and hovering a FORMAT or INFO key shows its header
-Description. **Copy as text** copies it. gVCF reference blocks
+in a window beside it: a card with the type, position and alleles, and FILTER (green for PASS)
+and, for ClinVar records, the significance as pills; rows for the file, alleles, ID, QUAL and,
+in a single-sample file, the sample's genotype (`GT · GQ`) and depths (`DP · AD · VAF`; VAF
+as written, or worked out from AD when the file has none); then sections for ClinVar's summary,
+what it does to the genes open here (gene, transcript, HGVS, consequence in columns), a
+Samples table of every FORMAT key (or, with one sample, its FORMAT fields as `KEY=value` chips)
+and every INFO field as chips. A section with more than 20 entries opens folded; click its title
+to show or fold it (remembered). All values are exactly as the file writes them; hovering a chip
+shows its header Description (and a long value whole), and clicking it copies `KEY=value`.
+**Copy as text**, **Copy REF** and **Copy ALT** copy. gVCF reference blocks
 (`<*>`/`<NON_REF>`) are skipped. **< Variant** / **Variant >** (or Ctrl+B / Ctrl+F, over the
 track to use) jump to the previous/next site from the outlined base, searching beyond what is
 loaded and on into the next (or previous) chromosomes, outlining the site and zooming to read

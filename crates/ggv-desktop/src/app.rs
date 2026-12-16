@@ -7,6 +7,7 @@ mod coding;
 mod context_menu;
 mod control;
 mod demo;
+mod details;
 mod dialogs;
 mod genome;
 mod inspector;
