@@ -241,7 +241,7 @@ pub struct Server {
 }
 
 /// The version with the commit as build metadata (0.9.2+abc1234), appended to any metadata the
-/// version already has (0.9.2+dt.1.abc1234) so there is a single '+'.
+/// version already has (0.10.0+dt.1.abc1234) so there is a single '+'.
 fn server_version() -> String {
     let (version, commit) = (env!("CARGO_PKG_VERSION"), env!("GGV_COMMIT"));
     let sep = if version.contains('+') { '.' } else { '+' };
