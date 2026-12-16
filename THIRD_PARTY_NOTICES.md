@@ -1,14 +1,16 @@
 # Third-party notices
 
 GGV is MIT-licensed (see [LICENSE](LICENSE)). Its release binaries (`ggv`, `ggv-desktop`) include the
-open-source crates below (191 in all), each under its own license as its authors publish it.
+open-source crates below (192 in all), each under its own license as its authors publish it.
 Every license here is permissive; where a crate offers a choice (for example `MIT OR Apache-2.0`, or
 `Apache-2.0 OR GPL-2.0-only`), GGV uses it under the permissive option. The full license texts are in
 each crate's repository and in its package on crates.io.
 
-Fonts: the desktop interface uses Figtree Regular and Medium (Copyright 2022 The Figtree Project
-Authors, SIL Open Font License 1.1; licence text in `crates/ggv-desktop/fonts/OFL-Figtree.txt`) and
-Noto Sans Regular as its fallback (Copyright 2015 Google LLC, SIL Open Font License 1.1;
+Fonts: the desktop interface uses Inter Regular, Medium and SemiBold (Copyright 2016 The Inter
+Project Authors, SIL Open Font License 1.1; licence text in `crates/ggv-desktop/fonts/OFL-Inter.txt`),
+JetBrains Mono Regular for monospace text (Copyright 2020 The JetBrains Mono Project Authors, SIL
+Open Font License 1.1; `crates/ggv-desktop/fonts/OFL-JetBrainsMono.txt`) and Noto Sans Regular as
+its fallback (Copyright 2015 Google LLC, SIL Open Font License 1.1;
 `crates/ggv-desktop/fonts/OFL-NotoSans.txt`), bundled in `ggv-desktop`, plus the fonts
 bundled with egui (`epaint_default_fonts`): Ubuntu (Ubuntu Font Licence 1.0), Hack (MIT, with
 Bitstream Vera and DejaVu notices), Noto Emoji (SIL Open Font License 1.1) and emoji-icon-font (MIT
@@ -19,6 +21,12 @@ EMBL-EBI; RefSeq and Ensembl transcript ids with their MANE Select / MANE Plus C
 `crates/ggv-annot/data/mane-grch38-v1.5.tsv.gz`), used to pick each gene's main transcript. MANE is
 a public-domain resource from NCBI and EMBL-EBI (https://www.ncbi.nlm.nih.gov/refseq/MANE/).
 
+Code: the depth estimated from a BAM or CRAM index alone (`BamFile::index_coverage` and the
+functions it uses in `crates/ggv-io/src/bam_file.rs`) is ported from Spindle
+(https://github.com/google/spindle, `src/bam.rs` and `src/cram.rs`), Copyright 2026 Google LLC,
+Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0); modified (rewritten for pasta's
+index types, CSI added).
+
 Regenerate this file with `cargo tree -e normal -p ggv-desktop -p ggv-cli --prefix none --format "{p}|{l}|{r}"`
 whenever dependencies change.
 
@@ -28,7 +36,7 @@ whenever dependencies change.
 |---|---|
 | MIT OR Apache-2.0 | 113 |
 | Apache-2.0 OR MIT | 18 |
-| MIT | 14 |
+| MIT | 15 |
 | MIT/Apache-2.0 | 9 |
 | Apache-2.0 | 7 |
 | MIT OR Apache-2.0 OR Zlib | 3 |
@@ -71,6 +79,7 @@ whenever dependencies change.
 | arrayref | 0.3.9 | BSD-2-Clause | [github.com/droundy/arrayref](https://github.com/droundy/arrayref) |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 | [github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 | [github.com/ash-rs/ash](https://github.com/ash-rs/ash) |
+| bigwig | 0.1.0 | MIT | [github.com/fulcrumgenomics/bigwig-rs](https://github.com/fulcrumgenomics/bigwig-rs) |
 | bit-set | 0.10.0 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-set](https://github.com/contain-rs/bit-set) |
 | bit-vec | 0.10.1 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT | [github.com/contain-rs/bit-vec](https://github.com/contain-rs/bit-vec) |

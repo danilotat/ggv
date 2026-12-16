@@ -149,10 +149,6 @@ impl Significance {
         }
     }
 
-    pub fn rgb(self) -> [u8; 3] {
-        self.rgb_in(false)
-    }
-
     /// The class's colour on the light or dark theme. On dark, uncertain (UCSC's navy) and other
     /// (dark grey) were nearly invisible; they get a light violet-blue, still apart from
     /// conflicting's sky blue, and a light grey.
@@ -717,7 +713,6 @@ mod tests {
             assert!(contrast(info_rgb_in("SVTYPE", Some(v), true), DARK_BG) >= 3.0, "{v}");
         }
         // Light: as before.
-        assert_eq!(Significance::Uncertain.rgb(), [20, 40, 150]);
         assert_eq!(Significance::Uncertain.rgb_in(false), [20, 40, 150]);
         assert_eq!(genotype_rgb(GenotypeClass::Het, false), Some([34, 12, 253]));
         assert_eq!(af_rgb(false), ([220, 0, 0], [0, 0, 220]));

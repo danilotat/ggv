@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 
@@ -91,190 +91,60 @@ impl Binner {
 
 // ---------- bigWig ----------
 
-struct Zoom {
-    reduction: u32,
-    index: u64,
-}
-
+/// A bigWig read through its index with the `bigwig` crate (local or remote, by byte range).
+/// GGV keeps its own zoom choice and binning, so bigWig bins match bedGraph and SEG bins.
 pub struct BigWig {
     path: PathBuf,
-    file: crate::remote::Source,
-    little: bool,
-    /// Name → (id, length).
-    chroms: Vec<(String, u32, u64)>,
-    zooms: Vec<Zoom>,
-    full_index: u64,
-    compressed: bool,
+    reader: bigwig::BigWigReader<BufReader<crate::remote::Source>>,
+    /// Zoom levels by increasing reduction.
+    zooms: Vec<bigwig::ZoomLevel>,
 }
 
 impl BigWig {
     pub fn open(path: &Path) -> crate::Result<Self> {
-        let io = |e: std::io::Error| crate::Error::Io { path: path.to_owned(), cause: e };
-        let mut file = crate::remote::Source::open(path).map_err(io)?;
-        let mut h = [0u8; 64];
-        file.read_exact(&mut h).map_err(io)?;
-        let little = match h[..4] {
-            [0x26, 0xFC, 0x8F, 0x88] => true,
-            [0x88, 0x8F, 0xFC, 0x26] => false,
-            _ => return Err(err(path, "not a bigWig file")),
-        };
-        let mut me = Self { path: path.to_owned(), file, little, chroms: Vec::new(), zooms: Vec::new(), full_index: 0, compressed: false };
-        let zoom_levels = me.u16(&h[6..8]);
-        let chrom_tree = me.u64(&h[8..16]);
-        me.full_index = me.u64(&h[24..32]);
-        me.compressed = me.u32(&h[52..56]) > 0;
-        let mut zh = vec![0u8; 24 * zoom_levels as usize];
-        me.file.read_exact(&mut zh).map_err(io)?;
-        for z in zh.chunks_exact(24) {
-            me.zooms.push(Zoom { reduction: me.u32(&z[0..4]), index: me.u64(&z[16..24]) });
-        }
-        me.zooms.sort_by_key(|z| z.reduction);
-        me.read_chrom_tree(chrom_tree)?;
-        Ok(me)
-    }
-
-    fn u16(&self, b: &[u8]) -> u16 {
-        let a = [b[0], b[1]];
-        if self.little { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) }
-    }
-    fn u32(&self, b: &[u8]) -> u32 {
-        let a = b[..4].try_into().unwrap();
-        if self.little { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
-    }
-    fn u64(&self, b: &[u8]) -> u64 {
-        let a = b[..8].try_into().unwrap();
-        if self.little { u64::from_le_bytes(a) } else { u64::from_be_bytes(a) }
-    }
-    fn f32(&self, b: &[u8]) -> f32 {
-        f32::from_bits(self.u32(b))
-    }
-
-    fn read_at(&mut self, offset: u64, len: usize) -> crate::Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        self.file.seek(SeekFrom::Start(offset)).map_err(|e| crate::Error::Io { path: self.path.clone(), cause: e })?;
-        self.file.read_exact(&mut buf).map_err(|e| crate::Error::Io { path: self.path.clone(), cause: e })?;
-        Ok(buf)
-    }
-
-    fn read_chrom_tree(&mut self, offset: u64) -> crate::Result<()> {
-        let h = self.read_at(offset, 32)?;
-        if self.u32(&h[0..4]) != 0x78CA_8C91 {
-            return Err(err(&self.path, "bigWig chromosome tree is damaged"));
-        }
-        let key_size = self.u32(&h[8..12]) as usize;
-        let mut stack = vec![offset + 32];
-        while let Some(node) = stack.pop() {
-            let nh = self.read_at(node, 4)?;
-            let (leaf, count) = (nh[0] == 1, self.u16(&nh[2..4]) as usize);
-            let item = key_size + 8;
-            let items = self.read_at(node + 4, item * count)?;
-            for it in items.chunks_exact(item) {
-                if leaf {
-                    let name = String::from_utf8_lossy(&it[..key_size]).trim_end_matches('\0').to_owned();
-                    self.chroms.push((name, self.u32(&it[key_size..key_size + 4]), u64::from(self.u32(&it[key_size + 4..key_size + 8]))));
-                } else {
-                    stack.push(self.u64(&it[key_size..key_size + 8]));
-                }
-            }
-        }
-        self.chroms.sort_by_key(|c| c.1);
-        Ok(())
+        let file = crate::remote::Source::open(path).map_err(|e| crate::Error::Io { path: path.to_owned(), cause: e })?;
+        let reader = bigwig::BigWigReader::new(BufReader::new(file)).map_err(|e| bw_err(path, e))?;
+        let mut zooms = reader.zoom_levels().to_vec();
+        zooms.sort_by_key(|z| z.reduction());
+        Ok(Self { path: path.to_owned(), reader, zooms })
     }
 
     pub fn contigs(&self) -> Vec<Contig> {
-        self.chroms.iter().map(|(n, _, l)| Contig { name: n.clone(), length: *l }).collect()
+        self.reader.chroms().iter().map(|c| Contig { name: c.name.clone(), length: u64::from(c.length) }).collect()
     }
 
-    fn chrom(&self, name: &str) -> Option<(u32, u64)> {
-        let find = |n: &str| self.chroms.iter().find(|c| c.0 == n).map(|c| (c.1, c.2));
+    /// The file's name for `name` (directly or through an alias) and its length.
+    fn chrom(&self, name: &str) -> Option<(String, u64)> {
+        let find = |n: &str| self.reader.chrom(n).map(|c| (c.name.clone(), u64::from(c.length)));
         find(name).or_else(|| contig_aliases(name).iter().find_map(|a| find(a)))
-    }
-
-    /// Data blocks (offset, size) whose span overlaps `chrom:start-end`, from an R-tree.
-    fn blocks(&mut self, index: u64, chrom: u32, start: u64, end: u64) -> crate::Result<Vec<(u64, u64)>> {
-        let h = self.read_at(index, 48)?;
-        if self.u32(&h[0..4]) != 0x2468_ACE0 {
-            return Err(err(&self.path, "bigWig index is damaged"));
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![index + 48];
-        let overlaps = |sc: u32, ss: u32, ec: u32, ee: u32| {
-            let a = (u64::from(sc) << 32) | u64::from(ss);
-            let b = (u64::from(ec) << 32) | u64::from(ee);
-            let (qa, qb) = ((u64::from(chrom) << 32) | start, (u64::from(chrom) << 32) | end);
-            a < qb && b > qa
-        };
-        while let Some(node) = stack.pop() {
-            let nh = self.read_at(node, 4)?;
-            let (leaf, count) = (nh[0] == 1, self.u16(&nh[2..4]) as usize);
-            let item = if leaf { 32 } else { 24 };
-            let items = self.read_at(node + 4, item * count)?;
-            for it in items.chunks_exact(item) {
-                let (sc, ss, ec, ee) = (self.u32(&it[0..4]), self.u32(&it[4..8]), self.u32(&it[8..12]), self.u32(&it[12..16]));
-                if !overlaps(sc, ss, ec, ee) {
-                    continue;
-                }
-                if leaf {
-                    out.push((self.u64(&it[16..24]), self.u64(&it[24..32])));
-                } else {
-                    stack.push(self.u64(&it[16..24]));
-                }
-            }
-        }
-        out.sort_unstable();
-        Ok(out)
-    }
-
-    fn block(&mut self, offset: u64, size: u64) -> crate::Result<Vec<u8>> {
-        let raw = self.read_at(offset, size as usize)?;
-        if !self.compressed {
-            return Ok(raw);
-        }
-        let mut out = Vec::new();
-        flate2::read::ZlibDecoder::new(&raw[..]).read_to_end(&mut out).map_err(|e| crate::Error::Io { path: self.path.clone(), cause: e })?;
-        Ok(out)
     }
 
     /// The raw intervals overlapping `name:start-end`, clipped to it.
     pub fn intervals(&mut self, name: &str, start: u64, end: u64) -> crate::Result<Vec<Interval>> {
-        let Some((id, len)) = self.chrom(name) else { return Ok(Vec::new()) };
+        let Some((chrom, len)) = self.chrom(name) else { return Ok(Vec::new()) };
         let end = end.min(len);
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let path = &self.path;
+        // Both fit: the contig length is a u32 in the file.
+        let items = self.reader.items(&chrom, start as u32, end as u32).map_err(|e| bw_err(path, e))?;
         let mut out = Vec::new();
-        for (off, size) in self.blocks(self.full_index, id, start, end)? {
-            let d = self.block(off, size)?;
-            let mut p = 0;
-            while p + 24 <= d.len() {
-                let (cid, cstart, step, span, ty, count) = (self.u32(&d[p..]), self.u32(&d[p + 4..]), self.u32(&d[p + 12..]), self.u32(&d[p + 16..]), d[p + 20], self.u16(&d[p + 22..]) as usize);
-                p += 24;
-                let size = match ty {
-                    1 => 12,
-                    2 => 8,
-                    3 => 4,
-                    _ => return Err(err(&self.path, format!("bigWig section type {ty}"))),
-                };
-                for k in 0..count {
-                    let it = &d[p + k * size..p + (k + 1) * size];
-                    let (s, e, v) = match ty {
-                        1 => (self.u32(&it[0..]), self.u32(&it[4..]), self.f32(&it[8..])),
-                        2 => (self.u32(&it[0..]), self.u32(&it[0..]) + span, self.f32(&it[4..])),
-                        _ => (cstart + k as u32 * step, cstart + k as u32 * step + span, self.f32(&it[0..])),
-                    };
-                    let (s, e) = (u64::from(s), u64::from(e));
-                    if cid == id && e > start && s < end {
-                        out.push(Interval { start: s.max(start), end: e.min(end), value: f64::from(v) });
-                    }
-                }
-                p += count * size;
+        for it in items {
+            let it = it.map_err(|e| bw_err(path, e))?;
+            let (s, e) = (u64::from(it.start), u64::from(it.end));
+            if e > start && s < end {
+                out.push(Interval { start: s.max(start), end: e.min(end), value: f64::from(it.value) });
             }
         }
         out.sort_by_key(|i| i.start);
         Ok(out)
     }
 
-    /// `n` bins over `name:start-end`, from the coarsest zoom level at most an eighth of a bin (summaries straddling bin edges are split by overlap) or the
-    /// raw data).
+    /// `n` bins over `name:start-end`, from the coarsest zoom level at most an eighth of a bin
+    /// (summaries straddling bin edges are split by overlap) or the raw data.
     pub fn bins(&mut self, name: &str, start: u64, end: u64, n: usize) -> crate::Result<Vec<Option<Bin>>> {
-        let Some((id, len)) = self.chrom(name) else { return Ok(vec![None; n.max(1)]) };
+        let Some((chrom, len)) = self.chrom(name) else { return Ok(vec![None; n.max(1)]) };
         // Bins always span the requested range (as for bedGraph and SEG), so callers can map
         // bin i to start + i * (end - start) / n; past the contig end they are just empty.
         // Clamping the range here instead stretched every bin and moved values.
@@ -282,7 +152,7 @@ impl BigWig {
             return Ok(vec![None; n.max(1)]);
         }
         let per_bin = (end - start) / n.max(1) as u64;
-        let zoom = self.zooms.iter().rev().find(|z| u64::from(z.reduction) * 8 <= per_bin).map(|z| z.index);
+        let zoom = self.zooms.iter().rev().find(|z| u64::from(z.reduction()) * 8 <= per_bin).copied();
         let mut b = Binner::new(start, end, n);
         let end = end.min(len);
         match zoom {
@@ -291,25 +161,30 @@ impl BigWig {
                     b.add(i.start, i.end, i.value, i.value, i.value, 1.0);
                 }
             }
-            Some(index) => {
-                for (off, size) in self.blocks(index, id, start, end)? {
-                    let d = self.block(off, size)?;
-                    for r in d.chunks_exact(32) {
-                        if self.u32(&r[0..]) != id {
-                            continue;
-                        }
-                        let (s, e, valid) = (u64::from(self.u32(&r[4..])), u64::from(self.u32(&r[8..])), u64::from(self.u32(&r[12..])));
-                        if valid == 0 || e <= s {
-                            continue;
-                        }
-                        let (min, max, sum) = (f64::from(self.f32(&r[16..])), f64::from(self.f32(&r[20..])), f64::from(self.f32(&r[24..])));
-                        b.add(s, e, sum / valid as f64, min, max, (valid as f64 / (e - s) as f64).min(1.0));
+            Some(level) => {
+                let path = &self.path;
+                let records = self.reader.zoom_records(level, &chrom, start as u32, end as u32).map_err(|e| bw_err(path, e))?;
+                for r in records {
+                    let r = r.map_err(|e| bw_err(path, e))?;
+                    let (s, e, valid) = (u64::from(r.start), u64::from(r.end), r.summary.covered_bases);
+                    if valid <= 0.0 || e <= s {
+                        continue;
                     }
+                    b.add(s, e, r.summary.sum / valid, r.summary.min, r.summary.max, (valid / (e - s) as f64).min(1.0));
                 }
             }
         }
         Ok(b.finish())
     }
+}
+
+/// A `bigwig` crate error as GGV's, naming the file.
+fn bw_err(path: &Path, e: bigwig::Error) -> crate::Error {
+    let cause = match e {
+        bigwig::Error::Io(e) => e,
+        other => std::io::Error::other(other.to_string()),
+    };
+    crate::Error::Io { path: path.to_owned(), cause }
 }
 
 // ---------- bedGraph ----------

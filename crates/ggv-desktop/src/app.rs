@@ -7,12 +7,14 @@ mod coding;
 mod context_menu;
 mod control;
 mod demo;
+mod details;
 mod dialogs;
 mod genome;
 mod inspector;
 mod locus_search;
 mod overview;
 mod palette;
+mod read_map;
 mod tool_window;
 mod tools;
 mod sv_view;
@@ -2093,6 +2095,8 @@ impl App {
             max_read_window: read_window() + SPAN_SLACK,
             max_coverage_window: COVERAGE_WINDOW,
             max_coverage_bytes: COVERAGE_BYTES,
+            // Remote files: wide views read nothing, depth comes from the index (as Spindle).
+            remote_index_coverage: true,
             // The app packs reads itself (sorting, grouping) on the loader thread.
             max_rows: 0,
             // As IGV: at most 100 reads drawn per 50 bp of start positions. Coverage and every
@@ -2170,7 +2174,7 @@ impl App {
         let Ok(seq) = reader.fetch(&region) else { return };
         let view = ViewData { region, reference: Some(seq), coverage: ggv_layout::Coverage::Unavailable, reads: None, read_counts: Default::default(), label: String::new(), downsampled: Vec::new(), reads_left_out: 0, contig_names: Default::default() };
         self.generation += 1;
-        let set = InstanceSet { generation: self.generation, instances: Arc::new(crate::tracks::build_reference(&view)) };
+        let set = InstanceSet { generation: self.generation, instances: Arc::new(crate::tracks::build_reference(&view, self.style.dark)) };
         self.reference = Some((Arc::new(view), set, (OWN, self.generation)));
     }
 
@@ -2644,7 +2648,7 @@ impl App {
 
             // Genomic coordinates: the locus box leads, a search field with its icon inside.
             let locus_w = fit.locus_w;
-            // Monospace: Figtree's digits are proportional, so coordinates would jitter as they
+            // Monospace: Inter's digits are proportional, so coordinates would jitter as they
             // change (see fonts.rs).
             self.locus_keys(ui);
             let edit = ui.add(
@@ -2701,11 +2705,12 @@ impl App {
 
             // Files.
             let open_button = theme::menu_button(ui, Icon::Folder, "Open", fit.compact);
-            let (open_r, _) = theme::group(ui, |ui| egui::containers::menu::MenuButton::from_button(open_button).ui(ui, |ui| {
+            let (open_r, _) = theme::group(ui, |ui| egui::containers::menu::MenuButton::from_button(open_button).config(crate::fonts::menu_config()).ui(ui, |ui| {
                 for (label, action) in [
                     ("Alignments (BAM, CRAM)…", actions::Action::AddBam),
                     ("Variants (VCF, BCF)…", actions::Action::AddVcf),
                     ("Genes (GTF, GFF3, BED)…", actions::Action::AddGenes),
+                    ("Signals (bigWig, bedGraph, SEG)…", actions::Action::AddSignals),
                     ("URL (https, s3, gs)…", actions::Action::OpenUrl),
                 ] {
                     if ui.button(label).clicked() {
@@ -2814,7 +2819,7 @@ impl App {
             theme::name_menu(&reads_r, fit.compact, "Reads");
             self.tag_input = tag_buf;
             if let Some(variants_button) = variants_button {
-                let (variants_r, _) = egui::containers::menu::MenuButton::from_button(variants_button).ui(ui, |ui| {
+                let (variants_r, _) = egui::containers::menu::MenuButton::from_button(variants_button).config(crate::fonts::menu_config()).ui(ui, |ui| {
                     if ui.button("< Previous variant").on_hover_text("Previous variant (Ctrl+B)").clicked() {
                         self.seek_variant(false, None);
                     }
@@ -3387,7 +3392,7 @@ impl App {
     /// name ran underneath it). The full name is on the header's hover.
     /// It ends before `right` (what [`Self::header_rows`] leaves).
     fn header_title(&self, painter: &egui::Painter, section: Rect, hit: Hit, text: String, right: f32) -> Rect {
-        let font = FontId::new(13.5, crate::fonts::medium());
+        let font = FontId::new(13.5, crate::fonts::semibold());
         let color = self.header_ink(hit).text;
         let room = (right - (section.left() + 8.0)).max(0.0);
         let galley = context_menu::truncated(painter, &text, font, color, room);
@@ -4186,7 +4191,11 @@ impl App {
             header.push_str(&format!("  ·  error: {e}"));
         }
         let right = self.header_rows(painter, section, Hit::Track(i));
-        self.header_title(painter, section, Hit::Track(i), header, right);
+        let right = self.reads_in_view_pill(painter, section, i, right);
+        let title = self.header_title(painter, section, Hit::Track(i), header, right);
+        if let Some(cur) = &t.current {
+            self.color_legend(painter, section, Hit::Track(i), cur.style, title.right() + 14.0, right);
+        }
         self.header_buttons(painter, section, Hit::Track(i));
 
         let Some(cur) = &t.current else { return };
@@ -4276,7 +4285,9 @@ impl App {
             }
         }
 
-        // The selected read's alignments (mate, split parts), outlined wherever they are loaded.
+        // The selected read's alignments (mate, split parts), outlined wherever they are loaded,
+        // the first one on screen labelled with its name and MAPQ (drawn last, over letters).
+        let mut chip: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
         if !self.sv_view.active && let Some(name) = &self.selected_read {
             let first = (t.scroll_y / rl.pitch).floor() as usize;
             let last = (((t.scroll_y + reads_rect.height()) / rl.pitch).ceil() as usize).min(packed.rows.len());
@@ -4291,12 +4302,22 @@ impl App {
                         Stroke::new(2.0, Color32::from_rgb(255, 140, 0)),
                         egui::StrokeKind::Outside,
                     );
+                    if chip.is_none() {
+                        let galley = rp.layout_no_wrap(format!("{} · MAPQ {}", read.name, read.mapq), FontId::monospace(10.0), self.pal().text);
+                        let size = galley.size() + Vec2::new(10.0, 4.0);
+                        // Above the read, or below it when there is no room above.
+                        let above = y - 3.0 - size.y;
+                        let cy = if above >= reads_rect.top() { above } else { y + rl.row_h + 3.0 };
+                        let cx = x0.max(reads_rect.left() + 2.0).min(reads_rect.right() - size.x - 2.0);
+                        chip = Some((Rect::from_min_size(Pos2::new(cx, cy), size), galley));
+                    }
                 }
             }
         }
 
         // Letters and deletion labels for the visible rows only.
         if rl.row_h < 9.0 {
+            self.selected_chip(&rp, chip);
             return;
         }
         let first_row = (t.scroll_y / rl.pitch).floor() as usize;
@@ -4318,7 +4339,7 @@ impl App {
                     let from = read.mismatches.partition_point(|m| (m.pos as f64) < vs.floor());
                     let visible = read.mismatches[from..].iter().take_while(|m| (m.pos as f64) < ve);
                     for m in visible.chain(clipped.iter().filter(|m| (m.pos as f64) >= vs.floor() && (m.pos as f64) < ve)) {
-                        let [cr, cg, cb] = tracks::base_rgb(m.base);
+                        let [cr, cg, cb] = tracks::base_text_rgb(m.base, cur.style.dark);
                         rp.text(
                             Pos2::new(self.x_of(section, vs, m.pos as f64 + 0.5), y + rl.row_h / 2.0),
                             Align2::CENTER_CENTER,
@@ -4340,6 +4361,64 @@ impl App {
                     }
                 }
             }
+        }
+        self.selected_chip(&rp, chip);
+    }
+
+    /// The selected read's label: its name and MAPQ in a chip edged in the selection's orange.
+    fn selected_chip(&self, painter: &egui::Painter, chip: Option<(Rect, std::sync::Arc<egui::Galley>)>) {
+        let Some((rect, galley)) = chip else { return };
+        painter.rect(rect, 3.0, self.pal().label_bg, Stroke::new(1.0, Color32::from_rgb(255, 140, 0)), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(5.0, 2.0), galley, self.pal().text);
+    }
+
+    /// "1,861 reads in view" in a pill at the right of an alignment track's header, before
+    /// `right`, while reads are on screen (and the header has room). Returns where the title must
+    /// end.
+    fn reads_in_view_pill(&self, painter: &egui::Painter, section: Rect, i: usize, right: f32) -> f32 {
+        let t = &self.tracks[i];
+        let Some(cur) = &t.current else { return right };
+        let Some((reads, _)) = &cur.view.reads else { return right };
+        let (vs, ve) = self.visible();
+        let n: usize = t.displayed_pack(cur).rows.iter().map(|row| visible_in_row(reads, row, vs, ve).count()).sum();
+        if n == 0 {
+            return right;
+        }
+        let muted = self.header_ink(Hit::Track(i)).muted;
+        let noun = if n == 1 { "read" } else { "reads" };
+        let galley = painter.layout_no_wrap(format!("{} {noun} in view", commas(n as u64)), FontId::monospace(10.0), muted);
+        let size = galley.size() + Vec2::new(12.0, 4.0);
+        if right - size.x < section.left() + 160.0 {
+            return right;
+        }
+        let rect = Rect::from_min_size(Pos2::new(right - size.x, section.top() + HEADER_H / 2.0 - size.y / 2.0), size);
+        painter.rect(rect, 3.0, self.pal().bg, Stroke::new(1.0, self.pal().rule), egui::StrokeKind::Inside);
+        painter.galley(rect.min + Vec2::new(6.0, 2.0), galley, muted);
+        rect.left() - 10.0
+    }
+
+    /// What the reads' colours mean (see [`tracks::legend`]), after the header's title from
+    /// `left`, when it fits before `right`.
+    fn color_legend(&self, painter: &egui::Painter, section: Rect, hit: Hit, style: tracks::Style, left: f32, right: f32) {
+        let items = tracks::legend(style.color, style.dark);
+        if items.is_empty() {
+            return;
+        }
+        let muted = self.header_ink(hit).muted;
+        let font = FontId::proportional(11.0);
+        let items: Vec<_> = items.into_iter().map(|(label, rgb)| (painter.layout_no_wrap(label.to_owned(), font.clone(), muted), rgb)).collect();
+        let total: f32 = items.iter().map(|(g, _)| 12.0 + g.size().x + 10.0).sum();
+        if left + total > right {
+            return;
+        }
+        let mid = section.top() + HEADER_H / 2.0;
+        let mut x = left;
+        for (galley, [r, g, b]) in items {
+            painter.rect_filled(Rect::from_center_size(Pos2::new(x + 4.0, mid), Vec2::splat(8.0)), 2.0, Color32::from_rgb(r, g, b));
+            x += 12.0;
+            let w = galley.size().x;
+            painter.galley(Pos2::new(x, mid - galley.size().y / 2.0), galley, muted);
+            x += w + 10.0;
         }
     }
 
@@ -4420,13 +4499,11 @@ impl App {
         show_tooltip(response, lines);
     }
 
-    /// A read's summary, as its hover and its details window show it: name and track, place,
-    /// MAPQ and flags, differences, what it has at `base`, and its mate, tags and mods.
-    pub(super) fn read_lines(&self, i: usize, r: &AlignedRead, base: u64) -> Vec<String> {
-        let t = &self.tracks[i];
-        let has_ref = t.current.as_ref().is_some_and(|c| c.view.reference.is_some());
-        let contig = t.current.as_ref().map_or("", |c| c.view.region.contig.as_str());
-        let at_base = if let Some(m) = r.mismatches.iter().find(|m| m.pos == base) {
+    /// What read `r` has at `base`: a mismatch (and its quality), a deletion or skip, a
+    /// modification, or that it matches (or, without a reference, is aligned).
+    pub(super) fn read_at_base(&self, i: usize, r: &AlignedRead, base: u64) -> String {
+        let has_ref = self.tracks[i].current.as_ref().is_some_and(|c| c.view.reference.is_some());
+        if let Some(m) = r.mismatches.iter().find(|m| m.pos == base) {
             format!("{} (Q{}) vs ref", m.base as char, m.quality)
         } else if r.deletions.iter().any(|d| (d.pos..d.pos + u64::from(d.len)).contains(&base)) {
             "deleted".to_owned()
@@ -4438,7 +4515,15 @@ impl App {
             "matches ref".to_owned()
         } else {
             "aligned".to_owned()
-        };
+        }
+    }
+
+    /// A read's summary, as its hover shows it: name and track, place,
+    /// MAPQ and flags, differences, what it has at `base`, and its mate, tags and mods.
+    pub(super) fn read_lines(&self, i: usize, r: &AlignedRead, base: u64) -> Vec<String> {
+        let t = &self.tracks[i];
+        let contig = t.current.as_ref().map_or("", |c| c.view.region.contig.as_str());
+        let at_base = self.read_at_base(i, r, base);
         vec![
             format!("{}  [{}]", r.name, t.short_label()),
             format!("{contig}:{}-{}  {}", commas(r.start + 1), commas(r.end), if r.reverse { "(−)" } else { "(+)" }),
@@ -5061,22 +5146,29 @@ fn read_extras(r: &AlignedRead) -> String {
             parts.push("mate on another contig".to_owned());
         }
     }
-    if !r.mods.is_empty() {
-        // Calls per code, with how many are likely modified (> 50%).
-        let mut codes: Vec<(u8, usize, usize)> = Vec::new();
-        for m in &r.mods {
-            match codes.iter_mut().find(|c| c.0 == m.code) {
-                Some(c) => {
-                    c.1 += 1;
-                    c.2 += usize::from(m.prob >= 128);
-                }
-                None => codes.push((m.code, 1, usize::from(m.prob >= 128))),
-            }
-        }
-        let list: Vec<String> = codes.iter().map(|(c, n, hi)| format!("{}: {hi}/{n} called", *c as char)).collect();
-        parts.push(format!("mods {}", list.join(", ")));
+    if let Some(mods) = mods_summary(r) {
+        parts.push(format!("mods {mods}"));
     }
     if parts.is_empty() { "unpaired, no HP/RG".to_owned() } else { parts.join(" · ") }
+}
+
+/// A read's base-modification calls per code, with how many are likely modified (> 50%):
+/// `m: 12/30 called`; `None` without any.
+pub(super) fn mods_summary(r: &AlignedRead) -> Option<String> {
+    if r.mods.is_empty() {
+        return None;
+    }
+    let mut codes: Vec<(u8, usize, usize)> = Vec::new();
+    for m in &r.mods {
+        match codes.iter_mut().find(|c| c.0 == m.code) {
+            Some(c) => {
+                c.1 += 1;
+                c.2 += usize::from(m.prob >= 128);
+            }
+            None => codes.push((m.code, 1, usize::from(m.prob >= 128))),
+        }
+    }
+    Some(codes.iter().map(|(c, n, hi)| format!("{}: {hi}/{n} called", *c as char)).collect::<Vec<_>>().join(", "))
 }
 
 
@@ -5122,7 +5214,7 @@ fn group_options(ui: &mut egui::Ui, value: &mut ggv_layout::GroupBy, pos: u64, t
 /// Menus whose settings you change several at a time stay open until you click elsewhere
 /// (or press Escape); an action that opens a window still closes them itself.
 fn keep_open() -> egui::containers::menu::MenuConfig {
-    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    crate::fonts::menu_config().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
 /// The build an annotation file's name declares (`hg38.ncbiRefSeq.gtf.gz`, `gencode.v44.GRCh38...`,

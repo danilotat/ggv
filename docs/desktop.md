@@ -87,6 +87,14 @@ header when a file lacks the contig.
   106,437 (position, code) entries over 100 kb (counts and summed likelihoods; calls on
   inserted bases, which samtools also prints, aren't drawn).
 - **Soft clips**: show clipped bases where they would align, paler, with their mismatches.
+- **How reads look**: each read is one outlined shape, its strand a tip at its end, with a
+  pixel's gap before the next read on its row. Insertions are purple I-beams; deletions a thin
+  line with ticks at both ends (their length on them when there is room). On the dark theme
+  reads are dark slate and the bases (mismatches, coverage, reference) a brighter set, so the
+  marks stand out rather than the reads; the light theme keeps IGV's colours. When reads are
+  coloured (strand, haplotype, insert size, base mods) the track header shows what each colour
+  means, and on its right how many reads are in view. The selected read is outlined in orange
+  and labelled with its name and MAPQ.
 - Copy a read name or position from the right-click menu. Read tooltips (and **Read details**)
   add HP, RG, insert size and mate position.
 - Startup flags: `--color` (`strand`, `haplotype`, `insert-size`, `base-mods`), `--group`,
@@ -134,11 +142,16 @@ the top, as in IGV: a site row (red for the alt allele fraction, from INFO/AF or
 faded when FILTER is not PASS) and a genotype row per sample (grey hom-ref, blue het, cyan
 hom-alt, pale no-call). Hover a site for position, type, REF/ALT, QUAL, FILTER, AF, genotype
 counts and INFO; hover a sample row for its GT, DP, GQ and AD. Click a site for its details,
-in a window beside it: the alleles and type, position and file, ID, QUAL and FILTER; ClinVar's
-summary for ClinVar records; what it does to the genes open here (gene, transcript, HGVS,
-consequence in columns); a Samples table of every FORMAT key; and every INFO field. All
-values are exactly as the file writes them, and hovering a FORMAT or INFO key shows its header
-Description. **Copy as text** copies it. gVCF reference blocks
+in a window beside it: a card with the type, position and alleles, and FILTER (green for PASS)
+and, for ClinVar records, the significance as pills; rows for the file, alleles, ID, QUAL and,
+in a single-sample file, the sample's genotype (`GT · GQ`) and depths (`DP · AD · VAF`; VAF
+as written, or worked out from AD when the file has none); then sections for ClinVar's summary,
+what it does to the genes open here (gene, transcript, HGVS, consequence in columns), a
+Samples table of every FORMAT key (or, with one sample, its FORMAT fields as `KEY=value` chips)
+and every INFO field as chips. A section with more than 20 entries opens folded; click its title
+to show or fold it (remembered). All values are exactly as the file writes them; hovering a chip
+shows its header Description (and a long value whole), and clicking it copies `KEY=value`.
+**Copy as text**, **Copy REF** and **Copy ALT** copy. gVCF reference blocks
 (`<*>`/`<NON_REF>`) are skipped. **< Variant** / **Variant >** (or Ctrl+B / Ctrl+F, over the
 track to use) jump to the previous/next site from the outlined base, searching beyond what is
 loaded and on into the next (or previous) chromosomes, outlining the site and zooming to read
@@ -247,8 +260,16 @@ times with it loaded: about 1 ms across all of chr17, 0.4 ms at 2 Mb, and unchan
   hg38 genes, a VCF called on another reference) the label becomes **Assembly mismatch**, and
   **View → Assembly and reference…** explains each file's build and every disagreement before
   mismatch colours or consequence labels are trusted. Custom assemblies are simply "unknown".
+- **Read details** has the same layout as a variant's: a card with the read name, strand, MAPQ
+  and its duplicate/QC-fail/secondary/supplementary flags as pills; a **Read map** of the
+  template (the read with its strand tip, its soft clips as dashed boxes with their lengths, its
+  mate with the TLEN line between them, and split parts from `SA` on a lane below, to scale, or
+  past a `//` break when on another contig or far away; click the mate or a part to go there)
+  under the pair's class (proper pair, orientation, insert size against the reads in view); rows for place, flags (named
+  on hover), what it has at the clicked base, differences, clips, HP, RG and modifications; and
+  sections for its mate and its split parts (folded above 6).
 - **Mates and split reads**: right-click a read → **Read details** for **Go to mate** and **Go to
-  split part** (from `SA`), which jump there (across chromosomes) and outline it; tooltips list both.
+  part** (from `SA`), which jump there (across chromosomes) and outline it; tooltips list both.
   **View mate in split screen** (and **In split screen** beside each split part) opens a pane
   beside the current one at the mate instead, the read selected and outlined in both. **Find read
   by name** offers the same for the read it finds.
@@ -275,7 +296,13 @@ times with it loaded: about 1 ms across all of chr17, 0.4 ms at 2 Mb, and unchan
   the index can't see MAPQ. Zoom in (or use `ggv query summary`) for counted depth. Views up to
   5 Mb are estimated the same way when the index places more than 16 MB of alignments in the
   loaded span (deep data: past a few hundred kb on 30x short reads), so a coverage-only view
-  never reads more than that, which matters most for remote files.
+  never reads more than that.
+- **Remote files** (a URL) are lazier still, as in Spindle: a view too wide for reads reads
+  nothing from the file at all. Depth comes from the index alone, each window's compressed bytes
+  divided by the bytes per base measured on the file's first 48 records when it is opened
+  (CRAM: 0.22 bytes per base), with no calibration on samples (each sample would be a round trip
+  to the server). It is rougher than the local estimate (on the bundled HG002 slice, 28x against
+  27.5x counted; single windows in repeats can be far off), and instant at any width.
 
 **Beyond IGV** — everything below is also in the **command palette** (Ctrl+K), and `?` lists
 every shortcut:
@@ -552,7 +579,7 @@ track's filters, so they agree with `ggv query junctions`.
 ## Signal tracks
 
 bigWig (`.bw`), bedGraph (`.bedGraph`, `.bg`, gzipped too) and SEG (`.seg`, copy number) open
-like any other file (command line, drag and drop, or MCP `open`). Signals draw as a bar chart
+like any other file (**Open > Signals…**, command line, drag and drop, or MCP `open`). Signals draw as a bar chart
 scaled to the values in view (negative values below the zero line); SEG files draw one heatmap
 row per sample, blue for loss and red for gain (log2 ratios, full colour at ±1.5). Hover for the
 value. bigWig files are read through their index, from the coarsest zoom level at most an eighth

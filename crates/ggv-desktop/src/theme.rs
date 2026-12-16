@@ -89,9 +89,19 @@ pub const GROUP_GAP: f32 = 10.0;
 
 /// Installs the visuals of both themes (switching between them swaps whole styles).
 pub fn install(ctx: &egui::Context) {
-    ctx.style_mut_of(egui::Theme::Light, |s| apply(&mut s.visuals, &LIGHT));
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        apply(&mut s.visuals, &LIGHT);
+        s.visuals.text_options.color_transfer_function = LIGHT_TEXT_GAMMA;
+    });
     ctx.style_mut_of(egui::Theme::Dark, |s| apply(&mut s.visuals, &DARK));
 }
+
+/// How glyph coverage becomes opacity in the light theme. egui's light default uses coverage
+/// as is, and blends it without gamma correction: the half-covered pixels along every stroke
+/// come out too dark, and dark text on a light ground reads about a tenth heavier (and smudged)
+/// than a browser draws the same font. `coverage^1.3` puts down the same ink as Chrome on the
+/// same Inter text at 13 px. The dark theme keeps egui's own curve, made for light-on-dark.
+const LIGHT_TEXT_GAMMA: egui::epaint::FontColorTransferFunction = egui::epaint::FontColorTransferFunction::Gamma(1.3);
 
 fn apply(v: &mut Visuals, p: &Palette) {
     let r = CornerRadius::same(RADIUS);

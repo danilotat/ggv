@@ -18,8 +18,8 @@ pub const MARGIN: i8 = 12;
 pub const GAP: f32 = 8.0;
 /// The narrowest a tool window gets by default.
 pub const MIN_WIDTH: f32 = 280.0;
-/// The title's size: body text, one step up.
-const TITLE_SIZE: f32 = 14.5;
+/// The title's size: the window's (compact) body text, one step up.
+const TITLE_SIZE: f32 = 13.5;
 
 /// Where a tool window opens.
 enum Spot {
@@ -138,6 +138,7 @@ impl<'a> ToolWindow<'a> {
                     .inner_margin(Margin::same(MARGIN))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = GAP;
+                        crate::fonts::compact(ui.style_mut());
                         add(ui)
                     })
                     .inner
@@ -162,7 +163,7 @@ fn title_bar(ui: &mut Ui, title: &str, closable: bool) -> bool {
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
     let left = rect.left() + f32::from(MARGIN);
     let close = Rect::from_center_size(pos2(rect.right() - f32::from(MARGIN) / 2.0 - 10.0, rect.center().y), vec2(theme::ICON_BUTTON_W - 4.0, theme::CONTROL_H - 4.0));
-    let font = FontId::new(TITLE_SIZE, crate::fonts::medium());
+    let font = FontId::new(TITLE_SIZE, crate::fonts::semibold());
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_owned(), font, p.text);
     let right = if closable { close.left() - 8.0 } else { rect.right() - f32::from(MARGIN) };
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(1.0));

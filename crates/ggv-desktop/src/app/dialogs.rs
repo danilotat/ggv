@@ -14,6 +14,7 @@ use super::App;
 pub(super) enum Then {
     AddTracks,
     AddGenes,
+    AddSignals,
     AddVariants,
     Reference,
     OpenSession,
@@ -83,6 +84,7 @@ impl App {
         match then {
             Then::AddTracks => self.add_tracks(chosen, ctx),
             Then::AddGenes => self.add_genes(chosen, ctx),
+            Then::AddSignals => self.add_signals(chosen, ctx),
             Then::AddVariants => self.add_variants(chosen, ctx),
             Then::Reference => self.set_reference(first, ctx),
             Then::OpenSession => {

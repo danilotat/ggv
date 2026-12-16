@@ -22,6 +22,7 @@ pub enum Action {
     AddBam,
     AddVcf,
     AddGenes,
+    AddSignals,
     OpenUrl,
     SetReference,
     SaveSession,
@@ -94,7 +95,7 @@ impl Action {
     pub fn all() -> Vec<Self> {
         use Action::*;
         let mut v = vec![
-            Palette, Shortcuts, GoToLocus, Back, Forward, ZoomIn, ZoomOut, AddBam, AddVcf, AddGenes, OpenUrl, SetReference, SaveSession,
+            Palette, Shortcuts, GoToLocus, Back, Forward, ZoomIn, ZoomOut, AddBam, AddVcf, AddGenes, AddSignals, OpenUrl, SetReference, SaveSession,
             OpenSession, RestoreSession, ExportPng, CopyImage, CopyLink, CopyCommand, CopyFasta, CopySam, Report, AddBookmark,
             Bookmarks, ExportBookmarks, QueueOpen, QueuePaste, QueueStop, ReviewVariants, NextVariant, PrevVariant, Filter,
             ClearFilter, FindRead, SeqSearch, Compare, NextDiff, PrevDiff, ToggleEvidence, ToggleSquish, ToggleSoftClips,
@@ -132,6 +133,7 @@ impl Action {
             AddBam => "Open alignments (BAM/CRAM)…".into(),
             AddVcf => "Open variants (VCF/BCF)…".into(),
             AddGenes => "Open gene annotation (GTF/GFF/BED)…".into(),
+            AddSignals => "Open signal tracks (bigWig/bedGraph/SEG)…".into(),
             OpenUrl => "Open a URL (https://, s3://, gs://)…".into(),
             SetReference => "Open reference FASTA…".into(),
             SaveSession => "Save session as…".into(),
@@ -349,6 +351,9 @@ impl App {
             AddGenes => {
                 self.ask(rfd::FileDialog::new().add_filter("Annotation", &["gtf", "gff", "gff3", "bed", "gz"]), super::dialogs::Kind::PickFiles, super::dialogs::Then::AddGenes);
             }
+            AddSignals => {
+                self.ask(rfd::FileDialog::new().add_filter("Signals", &["bw", "bigwig", "bedgraph", "bg", "seg", "gz"]), super::dialogs::Kind::PickFiles, super::dialogs::Then::AddSignals);
+            }
             SetReference => {
                 self.ask(rfd::FileDialog::new().add_filter("Reference", &["fa", "fasta", "fna", "gz", "bgz", "2bit"]), super::dialogs::Kind::PickFile, super::dialogs::Then::Reference);
             }
@@ -415,6 +420,8 @@ impl App {
             ToggleSoftClips => style.soft_clips = !style.soft_clips,
             ToggleDark => {
                 style.dark = !style.dark;
+                // The reference row's bases are coloured for the theme: built again.
+                self.reference = None;
                 ctx.set_theme(if style.dark { egui::Theme::Dark } else { egui::Theme::Light });
             }
             ToggleAllTranscripts => self.all_transcripts = !self.all_transcripts,

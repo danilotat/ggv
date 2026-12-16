@@ -46,6 +46,16 @@ impl SampleCall {
     pub fn ad_text(&self) -> Option<String> {
         (!self.ad.is_empty()).then(|| self.ad.iter().map(|v| v.map_or_else(|| ".".to_owned(), |v| v.to_string())).collect::<Vec<_>>().join(","))
     }
+
+    /// The fraction of the depth in AD on non-reference alleles (ALT depths over all of AD):
+    /// `None` without AD, with any of its values missing, or when it sums to 0. Worked out from
+    /// AD as written, so a file's own VAF field is not needed for it.
+    pub fn alt_fraction(&self) -> Option<f64> {
+        let ad: Vec<i32> = self.ad.iter().copied().collect::<Option<_>>()?;
+        let total: i64 = ad.iter().map(|&d| i64::from(d.max(0))).sum();
+        let alt: i64 = ad.iter().skip(1).map(|&d| i64::from(d.max(0))).sum();
+        (total > 0).then(|| alt as f64 / total as f64)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -739,6 +749,16 @@ mod tests {
 
     fn enc(a: i32, phased: bool) -> i32 {
         ((a + 1) << 1) | i32::from(phased)
+    }
+
+    #[test]
+    fn alt_fraction_from_ad() {
+        let call = |ad: Vec<Option<i32>>| SampleCall { class: GenotypeClass::Unknown, gt: ".".into(), dp: None, gq: None, ad };
+        assert_eq!(call(vec![Some(0), Some(29)]).alt_fraction(), Some(1.0));
+        assert_eq!(call(vec![Some(10), Some(5), Some(5)]).alt_fraction(), Some(0.5), "every ALT counts");
+        assert_eq!(call(vec![Some(5), None]).alt_fraction(), None, "a missing depth");
+        assert_eq!(call(vec![Some(0), Some(0)]).alt_fraction(), None, "no depth");
+        assert_eq!(call(vec![]).alt_fraction(), None, "no AD");
     }
 
     #[test]

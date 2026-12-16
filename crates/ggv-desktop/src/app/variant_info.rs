@@ -1,9 +1,11 @@
-//! A variant's details, as IGV shows them on click: the site, ClinVar's summary when the record
-//! is ClinVar's (significance, review stars, condition, gene, molecular consequence), what it
-//! does to the genes open here, the genotypes, and every INFO field with the header's
-//! description on its key's hover. Values are shown exactly as the file writes them (the record
-//! is read again as text). The window opens beside the variant clicked and stays until closed;
-//! clicking another variant replaces it.
+//! A variant's details, as IGV shows them on click, laid out with the parts every details
+//! window shares (`details.rs`): a card with the type, place, alleles and FILTER (and ClinVar's
+//! significance); rows for the file, alleles, ID, QUAL and, for one sample, its genotype and
+//! depths; then sections for ClinVar's summary, what it does to the genes open here, the
+//! samples (a table) or the one sample's FORMAT fields, and INFO, fields as chips with the
+//! header's description on hover. Long sections open folded. Values are shown exactly as the
+//! file writes them (the record is read again as text). The window opens beside the variant
+//! clicked and stays until closed; clicking another variant replaces it.
 
 use std::{
     path::PathBuf,
@@ -13,8 +15,11 @@ use std::{
 use eframe::egui;
 use ggv_io::{InfoField, RawRecord, Variant};
 
-use super::App;
-use crate::variants::Significance;
+use super::{
+    App,
+    details::{self, Fold, Pill, Tone},
+};
+use crate::{util::commas, variants::Significance};
 
 pub struct VariantPopup {
     pub file: String,
@@ -209,7 +214,7 @@ impl App {
         let inner = 2.0 * f32::from(super::tool_window::MARGIN) + 12.0;
         let min_width = (tables + inner).max(super::tool_window::MIN_WIDTH).min(screen.width() * 0.6);
         let mut open = true;
-        let mut copy = false;
+        let mut copy: Option<String> = None;
         let inspections: Vec<_> = (0..var.alts.len())
             .filter_map(|i| crate::sv::VariantContext::from_allele(&p.contig, var, i))
             .collect();
@@ -220,74 +225,88 @@ impl App {
             .min_width(min_width)
             .show(ctx, &mut open, |ui| {
                 super::inspector::visible_scroll_bars(ui);
-                header(ui, p, raw.as_ref());
-                match inspections.as_slice() {
-                    [variant] => {
-                        if ui.button("Inspect breakpoints").clicked() {
-                            inspection = Some(variant.clone());
-                        }
+                summary_card(ui, p, raw.as_ref());
+                details::actions(ui, |ui| {
+                    if ui.button("Copy as text").clicked() {
+                        copy = Some(text.clone());
                     }
-                    variants if !variants.is_empty() => {
-                        ui.menu_button("Inspect breakpoints", |ui| {
-                            for variant in variants {
-                                if ui.button(&variant.label).clicked() {
-                                    inspection = Some(variant.clone());
-                                    ui.close();
+                    if ui.button("Copy REF").on_hover_text(format!("{} bp", commas(var.reference.len() as u64))).clicked() {
+                        copy = Some(var.reference.clone());
+                    }
+                    if ui.button(if var.alts.len() > 1 { "Copy ALTs" } else { "Copy ALT" }).clicked() {
+                        copy = Some(var.alts.join(","));
+                    }
+                    match inspections.as_slice() {
+                        [variant] => {
+                            if ui.button("Inspect breakpoints").clicked() {
+                                inspection = Some(variant.clone());
+                            }
+                        }
+                        variants if !variants.is_empty() => {
+                            egui::containers::menu::MenuButton::new("Inspect breakpoints").config(crate::fonts::menu_config()).ui(ui, |ui| {
+                                for variant in variants {
+                                    if ui.button(&variant.label).clicked() {
+                                        inspection = Some(variant.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+                let body_h = (screen.height() * 0.6).clamp(160.0, 560.0);
+                egui::ScrollArea::vertical().id_salt("variant-body").max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    record_rows(ui, p, raw.as_ref());
+                    let clinvar = clinvar_lines(var);
+                    if !clinvar.is_empty() {
+                        details::section(ui, "ClinVar", None, Fold::Never, |ui| {
+                            for (k, v) in &clinvar {
+                                if *k == "Significance" {
+                                    details::row(ui, k, |ui| details::pill(ui, &significance_pill(ui, var, v)));
+                                } else {
+                                    details::kv(ui, k, v);
                                 }
                             }
                         });
                     }
-                    _ => {}
-                }
-                let body_h = (screen.height() * 0.6).clamp(160.0, 560.0);
-                egui::ScrollArea::vertical().id_salt("variant-body").max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = super::tool_window::GAP;
-                    let clinvar = clinvar_lines(var);
-                    if !clinvar.is_empty() {
-                        ui.separator();
-                        let sig = var.info_value("CLNSIG").map(Significance::of).unwrap_or(Significance::Other);
-                        let [r, g, b] = sig.rgb();
-                        ui.label(egui::RichText::new("ClinVar").strong().color(egui::Color32::from_rgb(r, g, b)));
-                        egui::Grid::new("clinvar").num_columns(2).striped(true).show(ui, |ui| {
-                            for (k, v) in &clinvar {
-                                ui.label(egui::RichText::new(*k).weak());
-                                ui.add(egui::Label::new(v).wrap());
-                                ui.end_row();
-                            }
-                        });
-                    }
                     if !consequences.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new("In the genes open here").strong());
-                        gene_grid(ui, &consequences);
+                        details::section(ui, "In the genes open here", Some(consequences.len()), Fold::Never, |ui| gene_grid(ui, &consequences));
                     }
                     match &raw {
                         Some(raw) => {
-                            if !raw.format.is_empty() && !raw.samples.is_empty() {
-                                ui.separator();
-                                ui.label(egui::RichText::new("Samples").strong());
-                                genotype_table(ui, p, raw);
+                            if !raw.format.is_empty() {
+                                match raw.samples.len() {
+                                    0 => {}
+                                    // One sample: its fields as chips, like INFO's.
+                                    1 => {
+                                        details::section(ui, "FORMAT", Some(raw.format.len()), Fold::Above(FOLD_ABOVE), |ui| {
+                                            let values = &raw.samples[0];
+                                            details::chips(ui, raw.format.iter().enumerate().map(|(k, key)| (key.as_str(), values.get(k).map_or("", String::as_str))), |k| description(&p.format_fields, k));
+                                        });
+                                    }
+                                    n => {
+                                        details::section(ui, "Samples", Some(n), Fold::Above(FOLD_ABOVE), |ui| genotype_table(ui, p, raw));
+                                    }
+                                }
                             }
                             // A record with no INFO (`.`) has no section, rather than a heading
                             // over nothing.
-                            if raw.info_pairs().next().is_some() {
-                                ui.separator();
-                                ui.label(egui::RichText::new("INFO").strong());
-                                info_rows(ui, p, raw);
+                            let n = raw.info_pairs().count();
+                            if n > 0 {
+                                details::section(ui, "INFO", Some(n), Fold::Above(FOLD_ABOVE), |ui| {
+                                    details::chips(ui, raw.info_pairs(), |k| description(&p.fields, k));
+                                });
                             }
                         }
                         None => {
-                            ui.separator();
                             ui.label(egui::RichText::new("Reading the record…").weak());
                         }
                     }
                 });
-                ui.separator();
-                if ui.button("Copy as text").clicked() {
-                    copy = true;
-                }
             });
-        if copy {
+        if let Some(text) = copy {
             ctx.copy_text(text);
         }
         if let Some(variant) = inspection {
@@ -317,6 +336,8 @@ impl App {
 const WIDTH: f32 = 460.0;
 /// Samples shown in the genotype table; a note counts the rest.
 const SAMPLES_SHOWN: usize = 20;
+/// Sections with more items than this (INFO fields, FORMAT keys, samples) open folded.
+const FOLD_ABOVE: usize = 20;
 /// Gap between table columns, and between the window and the variant beside it.
 const COLUMN_GAP: f32 = 16.0;
 /// Alleles longer than this (REF and ALT together) scroll in a box of a few lines.
@@ -398,54 +419,92 @@ fn parsed_record(p: &VariantPopup) -> RawRecord {
     }
 }
 
-/// The alleles and type; the position and file; ID, QUAL and FILTER.
-fn header(ui: &mut egui::Ui, p: &VariantPopup, raw: Option<&RawRecord>) {
+/// FILTER as a pill: PASS green, not filtered (`.`) grey, anything else amber.
+fn filter_pill(filter: &str) -> Pill {
+    let tone = match filter {
+        "PASS" => Tone::Good,
+        "." => Tone::Neutral,
+        _ => Tone::Warn,
+    };
+    Pill::new(filter, tone).hover("FILTER")
+}
+
+/// ClinVar's significance as a pill in its track colour.
+fn significance_pill(ui: &egui::Ui, var: &Variant, text: &str) -> Pill {
+    let sig = var.info_value("CLNSIG").map(Significance::of).unwrap_or(Significance::Other);
+    Pill::new(text, Tone::Rgb(sig.rgb_in(ui.visuals().dark_mode))).hover("ClinVar significance")
+}
+
+/// The card on top: the variant's type, its place and alleles, FILTER (and ClinVar's
+/// significance, for a ClinVar record) as pills.
+fn summary_card(ui: &mut egui::Ui, p: &VariantPopup, raw: Option<&RawRecord>) {
     let var = &p.var;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let alleles = format!("{} > {}", var.reference, var.alts.join(","));
-        let title = |ui: &mut egui::Ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add(egui::Label::new(egui::RichText::new(&alleles).size(15.0)).wrap());
-                ui.label(egui::RichText::new(var.kind()).weak().size(15.0));
-            });
-        };
-        if alleles.chars().count() > LONG_ALLELES {
-            egui::ScrollArea::vertical().id_salt("variant-alleles").max_height(64.0).auto_shrink([false, true]).show(ui, title);
-        } else {
-            title(ui);
-        }
+    let filter = raw.map_or_else(|| if var.filters.is_empty() { ".".to_owned() } else { var.filters.join(",") }, |r| r.filter.clone());
+    let mut pills = vec![filter_pill(&filter)];
+    if let Some(sig) = var.info_value("CLNSIG") {
+        pills.push(significance_pill(ui, var, &readable(sig)));
+    }
+    let headline = format!("{} {} → {}", locus(p, raw), super::allele(&var.reference), super::alleles(&var.alts.join(",")));
+    details::card(ui, &format!("Variant · {}", var.kind()), &pills, &headline, |_| ());
+}
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let pos = match raw {
-                Some(r) => format!("{}:{}", r.chrom, r.pos),
-                None => format!("{}:{}", p.contig, var.start + 1),
-            };
-            ui.label(pos);
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let shown = middle_truncated(ui, &p.file, &font, ui.available_width());
-            ui.add(egui::Label::new(egui::RichText::new(shown).weak()).truncate()).on_hover_text(p.path.display().to_string());
-        });
+/// `contig:pos` as the file writes them, the position with thousands separators.
+fn locus(p: &VariantPopup, raw: Option<&RawRecord>) -> String {
+    match raw {
+        Some(r) => format!("{}:{}", r.chrom, r.pos.parse::<u64>().map_or_else(|_| r.pos.clone(), commas)),
+        None => format!("{}:{}", p.contig, commas(p.var.start + 1)),
+    }
+}
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let pending = "…";
-            let pairs = [
-                ("ID", var.id.as_str()),
-                ("QUAL", raw.map_or(pending, |r| r.qual.as_str())),
-                ("FILTER", raw.map_or(pending, |r| r.filter.as_str())),
-            ];
-            for (k, (label, value)) in pairs.into_iter().enumerate() {
-                if k > 0 {
-                    ui.add_space(COLUMN_GAP - 4.0);
-                }
-                ui.label(egui::RichText::new(label).weak());
-                ui.label(value);
-            }
-        });
+/// The record's own rows: file, place, alleles, ID, QUAL, FILTER; for a single-sample file,
+/// its genotype and depths.
+fn record_rows(ui: &mut egui::Ui, p: &VariantPopup, raw: Option<&RawRecord>) {
+    let var = &p.var;
+    let pending = "…";
+    details::row(ui, "Track", |ui| {
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        let shown = middle_truncated(ui, &p.file, &font, ui.available_width());
+        ui.add(egui::Label::new(egui::RichText::new(shown).monospace()).truncate()).on_hover_text(p.path.display().to_string());
     });
+    details::kv(ui, "Locus", &locus(p, raw));
+    let alleles = format!("{} → {}", var.reference, var.alts.join(","));
+    if alleles.chars().count() > LONG_ALLELES {
+        details::kv(ui, "Alleles", &format!("{} bp → {}  ({})", commas(var.reference.len() as u64), var.alts.iter().map(|a| format!("{} bp", commas(a.len() as u64))).collect::<Vec<_>>().join(","), var.kind()));
+        egui::ScrollArea::vertical().id_salt("variant-alleles").max_height(64.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(&alleles).monospace()).wrap());
+        });
+    } else {
+        details::kv(ui, "Alleles", &format!("{alleles}  ({})", var.kind()));
+    }
+    if var.id != "." {
+        details::kv(ui, "ID", &var.id);
+    }
+    details::kv(ui, "QUAL", raw.map_or(pending, |r| r.qual.as_str()));
+    let filter = raw.map_or(pending, |r| r.filter.as_str());
+    details::row(ui, "FILTER", |ui| details::pill(ui, &filter_pill(filter)));
+    // One sample: its genotype and depths as rows, as written (VAF from AD when the file has
+    // none of its own).
+    let Some(raw) = raw.filter(|r| r.samples.len() == 1) else { return };
+    let get = |key: &str| raw.format.iter().position(|f| f == key).and_then(|k| raw.samples[0].get(k)).map(String::as_str).filter(|v| *v != ".");
+    if let Some(name) = p.samples.first() {
+        details::kv(ui, "Sample", name);
+    }
+    if let Some(gt) = get("GT") {
+        let gq = get("GQ").map(|q| format!(" · GQ:{q}")).unwrap_or_default();
+        details::kv(ui, "Genotype", &format!("{gt}{gq}"));
+    }
+    let mut depth: Vec<String> = ["DP", "AD"].into_iter().filter_map(|k| get(k).map(|v| format!("{k}:{v}"))).collect();
+    let computed = get("VAF").is_none();
+    match get("VAF") {
+        Some(v) => depth.push(format!("VAF:{v}")),
+        None => depth.extend(var.samples.first().and_then(|s| s.alt_fraction()).map(|f| format!("VAF:{:.1}%", f * 100.0))),
+    }
+    if !depth.is_empty() {
+        let (label, _) = details::kv(ui, "Depth", &depth.join(" · "));
+        if computed && depth.iter().any(|d| d.starts_with("VAF")) {
+            label.on_hover_text("VAF worked out from AD: ALT depths over all of AD");
+        }
+    }
 }
 
 /// How wide the gene grid and genotype table are drawn, the wider of the two.
@@ -469,7 +528,7 @@ fn tables_width(fonts: &mut egui::epaint::FontsView<'_>, style: &egui::Style, p:
             genes.iter().map(|r| r.effect.as_str()).collect(),
         ])
     };
-    let gt_w = raw.filter(|r| !r.format.is_empty()).map_or(0.0, |raw| {
+    let gt_w = raw.filter(|r| !r.format.is_empty() && r.samples.len() > 1).map_or(0.0, |raw| {
         let rows: Vec<(&String, &Vec<String>)> = p.samples.iter().zip(&raw.samples).take(SAMPLES_SHOWN).collect();
         let mut cols = vec![rows.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()];
         for (k, key) in raw.format.iter().enumerate() {
@@ -520,39 +579,6 @@ fn genotype_table(ui: &mut egui::Ui, p: &VariantPopup, raw: &RawRecord) {
     if raw.samples.len() > SAMPLES_SHOWN {
         ui.label(egui::RichText::new(format!("and {} more samples", raw.samples.len() - SAMPLES_SHOWN)).weak());
     }
-}
-
-/// One line per INFO field in file order: the key (weak, its header Description on hover) in a
-/// column as wide as the longest key, the value beside it, wrapping within its column.
-fn info_rows(ui: &mut egui::Ui, p: &VariantPopup, raw: &RawRecord) {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let key_w = raw.info_pairs().map(|(k, _)| ui.painter().layout_no_wrap(k.to_owned(), font.clone(), egui::Color32::WHITE).size().x).fold(0.0, f32::max).ceil();
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        for (k, v) in raw.info_pairs() {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = COLUMN_GAP;
-                let key = ui
-                    .allocate_ui_with_layout(egui::vec2(key_w, 0.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        ui.set_min_width(key_w);
-                        ui.add(egui::Label::new(egui::RichText::new(k).weak()).extend())
-                    })
-                    .inner;
-                if let Some(d) = description(&p.fields, k) {
-                    key.on_hover_text(d);
-                }
-                let value_w = ui.available_width();
-                ui.vertical(|ui| {
-                    ui.set_max_width(value_w);
-                    if v.is_empty() {
-                        ui.label(egui::RichText::new("(flag)").weak());
-                    } else {
-                        ui.add(egui::Label::new(v).wrap());
-                    }
-                });
-            });
-        }
-    });
 }
 
 #[cfg(test)]

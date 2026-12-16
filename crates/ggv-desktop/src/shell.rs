@@ -401,6 +401,7 @@ impl Shell {
         }
         if let Some(settings) = &mut self.sv {
             egui::ComboBox::from_id_salt("sv-background")
+                .popup_style(crate::fonts::menu_style.into())
                 .selected_text(format!("{:?} background", settings.background))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut settings.background, Background::Show, "Show background");

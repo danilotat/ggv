@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -31,6 +31,14 @@ use std::{
 const BLOCK: u64 = 256 * 1024;
 /// Blocks fetched in one request when reads run forward.
 const READ_AHEAD: u64 = 4;
+/// Most bytes fetched in one round when reads follow a plan ([`RemoteFile::set_plan`]).
+const PLAN_ROUND: u64 = 8 * 1024 * 1024;
+/// Most blocks in one request of a round.
+const PIECE_BLOCKS: u64 = 4;
+/// Requests of a round in flight at once. Object stores answer each request after a fixed
+/// delay (hundreds of ms on GCS) and serve each connection at a few MB/s, so several at once
+/// cost little more than one.
+const PARALLEL: usize = 8;
 const RETRIES: u32 = 3;
 const MAX_REDIRECTS: u32 = 5;
 
@@ -211,6 +219,8 @@ fn agent() -> &'static ureq::Agent {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0) // followed here, so each hop's host is checked
+            .max_idle_connections(4 * PARALLEL)
+            .max_idle_connections_per_host(PARALLEL)
             .user_agent(concat!("ggv/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
@@ -434,6 +444,79 @@ impl Shared {
         }
         first.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "empty range"))
     }
+
+    /// Block `b`, which lies in `plan` (sorted runs of blocks): on a miss, the blocks of the
+    /// plan from `b` on that aren't cached, up to [`PLAN_ROUND`] bytes, are fetched as
+    /// requests of up to [`PIECE_BLOCKS`] blocks, [`PARALLEL`] at once.
+    fn planned(&self, b: u64, plan: &[(u64, u64)]) -> io::Result<Arc<Vec<u8>>> {
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(data) = cache.get(b) {
+                return Ok(data);
+            }
+            // At most half the cache, so a round doesn't evict its own blocks.
+            let budget = (PLAN_ROUND / BLOCK).min(cache.capacity as u64 / 2).max(1);
+            let mut taken = 0;
+            let from = plan.partition_point(|r| r.1 <= b);
+            'runs: for &(first, end) in &plan[from..] {
+                for block in first.max(b)..end {
+                    if taken == budget {
+                        break 'runs;
+                    }
+                    if cache.blocks.contains_key(&block) {
+                        continue;
+                    }
+                    taken += 1;
+                    match pieces.last_mut() {
+                        Some(p) if p.1 == block && p.1 - p.0 < PIECE_BLOCKS => p.1 += 1,
+                        _ => pieces.push((block, block + 1)),
+                    }
+                }
+            }
+        }
+        if pieces.first().is_none_or(|p| p.0 != b) {
+            return self.block(b, 1); // not in the plan after all
+        }
+        let fetch = |&(a, e): &(u64, u64)| self.fetch(a * BLOCK, (e * BLOCK).min(self.len));
+        let results: Vec<io::Result<Vec<u8>>> = if pieces.len() == 1 {
+            vec![fetch(&pieces[0])]
+        } else {
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<io::Result<Vec<u8>>>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..PARALLEL.min(pieces.len()) {
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(piece) = pieces.get(i) else { break };
+                            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(fetch(piece));
+                        }
+                    });
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| Err(io::Error::other("not fetched")))).collect()
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first = None;
+        // Later pieces first, so block `b`, needed now, is the most recently used.
+        for (&(a, _), result) in pieces.iter().zip(results).rev() {
+            // A failed later piece is fetched again when it is reached; only `b`'s must succeed.
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(e) if a == b => return Err(e),
+                Err(_) => continue,
+            };
+            for (i, chunk) in bytes.chunks(BLOCK as usize).enumerate() {
+                let data = Arc::new(chunk.to_vec());
+                if a + i as u64 == b {
+                    first = Some(data.clone());
+                }
+                cache.put(a + i as u64, data);
+            }
+        }
+        first.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "empty range"))
+    }
 }
 
 /// A remote file read by byte range: `Read + Seek` like a `File`.
@@ -442,12 +525,35 @@ pub struct RemoteFile {
     pos: u64,
     /// The block read last, to detect forward reads and fetch ahead.
     last_block: Option<u64>,
+    /// Runs of blocks the coming reads will cover (see [`Self::set_plan`]), sorted.
+    plan: Vec<(u64, u64)>,
 }
 
 impl RemoteFile {
     /// Opens `location` (`https://`, `s3://`, ...): one small request for its length and ETag.
     pub fn open(location: &str) -> io::Result<Self> {
-        Ok(Self { shared: Shared::open(location)?, pos: 0, last_block: None })
+        Ok(Self { shared: Shared::open(location)?, pos: 0, last_block: None, plan: Vec::new() })
+    }
+
+    /// The byte ranges `start..end` the coming reads will cover, such as an index query's
+    /// chunks. A read that misses the cache inside them fetches the rest of them, up to
+    /// [`PLAN_ROUND`] bytes, as several requests at once instead of one at a time: each
+    /// request to an object store waits hundreds of ms before its first byte. An empty plan
+    /// goes back to plain read-ahead.
+    pub fn set_plan(&mut self, ranges: &[(u64, u64)]) {
+        let mut runs: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(s, e)| (s / BLOCK, e.min(self.shared.len).div_ceil(BLOCK)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        runs.sort_unstable();
+        self.plan.clear();
+        for (a, b) in runs {
+            match self.plan.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => self.plan.push((a, b)),
+            }
+        }
     }
 
     pub fn len(&self) -> u64 {
@@ -478,8 +584,13 @@ impl Read for RemoteFile {
             return Ok(0);
         }
         let b = self.pos / BLOCK;
-        let ahead = if self.last_block.is_some_and(|l| l + 1 == b || l == b) { READ_AHEAD } else { 1 };
-        let data = self.shared.block(b, ahead)?;
+        let planned = self.plan.get(self.plan.partition_point(|r| r.1 <= b)).is_some_and(|r| r.0 <= b);
+        let data = if planned {
+            self.shared.planned(b, &self.plan)?
+        } else {
+            let ahead = if self.last_block.is_some_and(|l| l + 1 == b || l == b) { READ_AHEAD } else { 1 };
+            self.shared.block(b, ahead)?
+        };
         self.last_block = Some(b);
         let off = (self.pos - b * BLOCK) as usize;
         let n = buf.len().min(data.len().saturating_sub(off));
@@ -523,6 +634,17 @@ impl Source {
         match self {
             Self::File(f) => Ok(f.metadata()?.len()),
             Self::Remote(r) => Ok(r.len()),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// See [`RemoteFile::set_plan`]; nothing for a local file.
+    pub fn set_plan(&mut self, ranges: &[(u64, u64)]) {
+        if let Self::Remote(r) = self {
+            r.set_plan(ranges);
         }
     }
 }
@@ -753,6 +875,31 @@ mod tests {
         let missing = RemoteFile::open(&format!("{base}/nope.bin")).err().unwrap();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(exists(Path::new(&format!("{base}/f.bin"))) && !exists(Path::new(&format!("{base}/nope.bin"))));
+
+        // A plan: the first miss inside it fetches all of it (it fits one round), the rest of
+        // its reads come from the cache, and reads outside it work as before.
+        let big: Vec<u8> = (0..(BLOCK as usize * 20 + 77)).map(|i| (i * 13 % 241) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &big).unwrap();
+        let mut g = RemoteFile::open(&format!("{base}/big.bin")).unwrap();
+        let ranges = [(3 * BLOCK + 10, 9 * BLOCK), (12 * BLOCK, 12 * BLOCK + 5), (19 * BLOCK + 100, big.len() as u64 + 1000)];
+        g.set_plan(&ranges);
+        let before = served.load(Ordering::Relaxed);
+        let mut got = Vec::new();
+        for &(s, e) in &ranges {
+            let e = e.min(big.len() as u64);
+            let mut buf = vec![0u8; (e - s) as usize];
+            g.seek(SeekFrom::Start(s)).unwrap();
+            g.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, big[s as usize..e as usize]);
+            got.push(served.load(Ordering::Relaxed) - before);
+        }
+        // 6 + 1 + 2 blocks in pieces of at most 4: 2 + 1 + 1 requests, all in the first round.
+        assert_eq!(got, vec![4, 4, 4]);
+        g.set_plan(&[]);
+        g.seek(SeekFrom::Start(15 * BLOCK)).unwrap();
+        g.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, big[15 * BLOCK as usize..15 * BLOCK as usize + 10]);
+        assert_eq!(served.load(Ordering::Relaxed) - before, 5);
 
         let refused = check_host_with(&format!("{base}/g.bin"), false).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");

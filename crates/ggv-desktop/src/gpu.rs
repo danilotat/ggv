@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use eframe::wgpu::util::DeviceExt as _;
 use eframe::{egui, egui_wgpu, wgpu};
 
-/// One rectangle or arrowhead. 32 bytes; x in bases from the data origin, y in points.
+/// One rectangle (or a shape cut from one: a read's tip, an I-beam). 32 bytes; x in bases from the data origin, y in points.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Instance {
@@ -28,8 +28,6 @@ pub struct Instance {
 const _: () = assert!(size_of::<Instance>() == 32);
 
 pub const FLAG_SCROLL: u32 = 1;
-pub const KIND_ARROW_RIGHT: u32 = 1 << 1;
-pub const KIND_ARROW_LEFT: u32 = 2 << 1;
 pub const FLAG_GAP: u32 = 8;
 pub const FLAG_MARKER: u32 = 16;
 /// At least 3 px wide, centred (variants, which are often 1 bp).
@@ -38,6 +36,21 @@ pub const FLAG_MIN3: u32 = 32;
 pub const FLAG_COV: u32 = 64;
 /// Rounded corners with anti-aliased edges (variant sites, reference bases).
 pub const FLAG_ROUND: u32 = 128;
+/// A block of a read: edged along its top and bottom in a shade of its own colour (rows at
+/// least 6 points tall), as one outlined shape with the read's other blocks.
+pub const FLAG_READ: u32 = 256;
+/// A read's first (leftmost) block: edged on its left too.
+pub const FLAG_READ_START: u32 = 512;
+/// A read's last block: edged on its right too, and a 1 px gap after it when wide, so reads
+/// that follow one another on a row stay apart.
+pub const FLAG_READ_END: u32 = 1024;
+/// The read's strand, as a tip shaped into the block's left (reverse) or right (forward) end.
+pub const FLAG_TIP_LEFT: u32 = 2048;
+pub const FLAG_TIP_RIGHT: u32 = 4096;
+/// A deletion across a row: a thin line through the middle, ticks at both ends when wide.
+pub const FLAG_DELETION: u32 = 8192;
+/// An insertion's I-beam centred on x0: a 2 px bar with caps 6 px wide.
+pub const KIND_IBEAM: u32 = 3 << 1;
 
 /// A GPU slot id, unique for the process: each track (and each pane's reference row) draws
 /// into its own slot, so several panes and tracks never overwrite each other's buffers.
