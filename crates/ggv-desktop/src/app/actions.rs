@@ -415,6 +415,8 @@ impl App {
             ToggleSoftClips => style.soft_clips = !style.soft_clips,
             ToggleDark => {
                 style.dark = !style.dark;
+                // The reference row's bases are coloured for the theme: built again.
+                self.reference = None;
                 ctx.set_theme(if style.dark { egui::Theme::Dark } else { egui::Theme::Light });
             }
             ToggleAllTranscripts => self.all_transcripts = !self.all_transcripts,

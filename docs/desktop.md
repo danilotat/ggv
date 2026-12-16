@@ -87,6 +87,11 @@ header when a file lacks the contig.
   106,437 (position, code) entries over 100 kb (counts and summed likelihoods; calls on
   inserted bases, which samtools also prints, aren't drawn).
 - **Soft clips**: show clipped bases where they would align, paler, with their mismatches.
+- **How reads look**: each read is one outlined shape, its strand a tip at its end, with a
+  pixel's gap before the next read on its row. Insertions are purple I-beams; deletions a thin
+  line with ticks at both ends (their length on them when there is room). On the dark theme
+  reads are dark slate and the bases (mismatches, coverage, reference) a brighter set, so the
+  marks stand out rather than the reads; the light theme keeps IGV's colours.
 - Copy a read name or position from the right-click menu. Read tooltips (and **Read details**)
   add HP, RG, insert size and mate position.
 - Startup flags: `--color` (`strand`, `haplotype`, `insert-size`, `base-mods`), `--group`,

@@ -2171,7 +2171,7 @@ impl App {
         let Ok(seq) = reader.fetch(&region) else { return };
         let view = ViewData { region, reference: Some(seq), coverage: ggv_layout::Coverage::Unavailable, reads: None, read_counts: Default::default(), label: String::new(), downsampled: Vec::new(), reads_left_out: 0, contig_names: Default::default() };
         self.generation += 1;
-        let set = InstanceSet { generation: self.generation, instances: Arc::new(crate::tracks::build_reference(&view)) };
+        let set = InstanceSet { generation: self.generation, instances: Arc::new(crate::tracks::build_reference(&view, self.style.dark)) };
         self.reference = Some((Arc::new(view), set, (OWN, self.generation)));
     }
 
@@ -4319,7 +4319,7 @@ impl App {
                     let from = read.mismatches.partition_point(|m| (m.pos as f64) < vs.floor());
                     let visible = read.mismatches[from..].iter().take_while(|m| (m.pos as f64) < ve);
                     for m in visible.chain(clipped.iter().filter(|m| (m.pos as f64) >= vs.floor() && (m.pos as f64) < ve)) {
-                        let [cr, cg, cb] = tracks::base_rgb(m.base);
+                        let [cr, cg, cb] = tracks::base_text_rgb(m.base, cur.style.dark);
                         rp.text(
                             Pos2::new(self.x_of(section, vs, m.pos as f64 + 0.5), y + rl.row_h / 2.0),
                             Align2::CENTER_CENTER,

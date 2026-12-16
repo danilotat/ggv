@@ -294,7 +294,7 @@ impl Loader {
                     let depth_index = Arc::new(tracks::DepthIndex::of(&coverage));
                     let instances = tracks::build(&view, &coverage, &packed, req.style);
                     let reference = (view.reference.is_some() && view.reads.is_some())
-                        .then(|| Arc::new(tracks::build_reference(&view)));
+                        .then(|| Arc::new(tracks::build_reference(&view, req.style.dark)));
                     Loaded {
                         id: req.id,
                         view,

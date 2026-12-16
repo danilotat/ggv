@@ -4,7 +4,8 @@
 use ggv_layout::{AlignedRead, Coverage, CoverageColumn, GroupBy, PackOptions, Packed, SortBy, ViewData};
 
 use crate::gpu::{
-    FLAG_COV, FLAG_GAP, FLAG_MARKER, FLAG_SCROLL, Instance, KIND_ARROW_LEFT, KIND_ARROW_RIGHT,
+    FLAG_COV, FLAG_DELETION, FLAG_GAP, FLAG_MARKER, FLAG_READ, FLAG_READ_END, FLAG_READ_START, FLAG_SCROLL, FLAG_TIP_LEFT, FLAG_TIP_RIGHT, Instance,
+    KIND_IBEAM,
 };
 
 /// Vertical layout of one track's section, in points from the section's top. Each track is
@@ -266,9 +267,76 @@ pub fn base_text_rgb(b: u8, dark: bool) -> [u8; 3] {
     }
 }
 
-fn base_color(b: u8, a: u8) -> u32 {
-    let [r, g, bl] = base_rgb(b);
+/// A base's colour at opacity `a`: IGV's on the light theme; on the dark one, the brighter
+/// set letters use ([`base_text_rgb`]), so reference, mismatches and coverage agree.
+fn base_color(b: u8, a: u8, dark: bool) -> u32 {
+    let [r, g, bl] = base_text_rgb(b, dark);
     rgba(r, g, bl, a)
+}
+
+/// What reads, their marks and coverage are drawn in, per theme. The light theme keeps IGV's
+/// colours; the dark one draws reads as dark slate, so the reads stay quiet and the
+/// mismatches, indels and colourings on them stand out (light grey reads on a dark background
+/// made the gaps between them read as the objects).
+#[derive(Clone, Copy, Debug)]
+pub struct Ink {
+    pub read: [u8; 3],
+    /// Forward, reverse.
+    pub strand: [[u8; 3]; 2],
+    /// HP 1, HP 2, any other HP.
+    pub haplotype: [[u8; 3]; 3],
+    /// Pair classes: mate on another contig, RL, LL, RR, insert too large, too small.
+    pub pair: [[u8; 3]; 6],
+    pub deletion: [u8; 3],
+    pub skip: [u8; 3],
+    pub insertion: [u8; 3],
+    pub pair_line: [u8; 3],
+    pub split_line: [u8; 3],
+    pub depth: [u8; 3],
+    /// Binned coverage: the bin's deepest base, behind its mean.
+    pub depth_max: [u8; 3],
+    /// Depth estimated from the index.
+    pub depth_estimated: [u8; 3],
+}
+
+pub const LIGHT_INK: Ink = Ink {
+    read: [185, 185, 185],
+    strand: [[230, 160, 160], [160, 160, 230]],
+    haplotype: [[230, 150, 150], [150, 150, 230], [150, 210, 150]],
+    pair: [[240, 140, 40], [0, 150, 0], [0, 150, 150], [20, 50, 200], [210, 30, 30], [30, 30, 210]],
+    deletion: [30, 30, 30],
+    skip: [150, 150, 150],
+    insertion: [138, 94, 161],
+    pair_line: [150, 150, 150],
+    split_line: [70, 110, 200],
+    depth: [112, 160, 181],
+    depth_max: [170, 197, 211],
+    depth_estimated: [160, 175, 200],
+};
+
+/// Slate reads; colourings as muted tints of the light theme's hues, dark enough that the
+/// base colours over them still read.
+pub const DARK_INK: Ink = Ink {
+    read: [61, 67, 79],
+    strand: [[104, 70, 82], [62, 80, 118]],
+    haplotype: [[122, 68, 76], [64, 84, 138], [62, 112, 80]],
+    pair: [[184, 110, 40], [46, 132, 70], [36, 128, 132], [60, 90, 196], [186, 56, 56], [82, 82, 204]],
+    deletion: [148, 156, 172],
+    skip: [96, 104, 118],
+    insertion: [192, 132, 252],
+    pair_line: [96, 104, 118],
+    split_line: [96, 140, 230],
+    depth: [71, 85, 105],
+    depth_max: [100, 116, 139],
+    depth_estimated: [88, 104, 132],
+};
+
+pub fn ink(dark: bool) -> &'static Ink {
+    if dark { &DARK_INK } else { &LIGHT_INK }
+}
+
+fn solid([r, g, b]: [u8; 3]) -> u32 {
+    rgba(r, g, b, 255)
 }
 
 /// IGV shades mismatches by base quality: faint below 5, solid from 20.
@@ -310,17 +378,17 @@ pub fn row_layout(packed: &Packed, style: Style) -> RowLayout {
     if style.squished {
         RowLayout { row_h: 3.0, pitch: 4.0, rows }
     } else {
-        RowLayout { row_h: 10.0, pitch: 12.0, rows }
+        RowLayout { row_h: 10.0, pitch: 13.0, rows }
     }
 }
 
 /// The shared reference row: coloured bars from 1 point per base until letters take over.
-pub fn build_reference(view: &ViewData) -> Vec<Instance> {
+pub fn build_reference(view: &ViewData, dark: bool) -> Vec<Instance> {
     let mut b = Builder { out: Vec::new(), origin: view.region.start };
     if let Some(reference) = &view.reference {
         for (i, &base) in reference.iter().enumerate() {
             let p = view.region.start + i as u64;
-            b.push(p, p + 1, 1.5, REF_H - 1.5, base_color(base, 255), crate::gpu::FLAG_ROUND | crate::gpu::FLAG_GAP, (1.0, LETTERS_PPB));
+            b.push(p, p + 1, 1.5, REF_H - 1.5, base_color(base, 255, dark), crate::gpu::FLAG_ROUND | crate::gpu::FLAG_GAP, (1.0, LETTERS_PPB));
         }
     }
     b.out
@@ -439,7 +507,7 @@ pub fn build(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style
 
 pub fn build_sv(view: &ViewData, coverage: &Coverage, packed: &Packed, style: Style, prominent: Option<&std::collections::HashSet<usize>>) -> Vec<Instance> {
     let mut b = Builder { out: Vec::new(), origin: view.region.start };
-    coverage_instances(&mut b, view, coverage, style.coverage_scale, style.detail);
+    coverage_instances(&mut b, view, coverage, style.coverage_scale, style.detail, style.dark);
 
     if let Some((reads, _)) = &view.reads {
         let rl = row_layout(packed, style);
@@ -469,14 +537,14 @@ pub fn build_sv(view: &ViewData, coverage: &Coverage, packed: &Packed, style: St
             // one across the insert, as IGV draws it.
             if style.link_splits || style.view_pairs {
                 let mid = y + rl.row_h / 2.0;
-                let pair_line = if style.dark { rgba(120, 120, 120, 255) } else { rgba(150, 150, 150, 255) };
+                let (pair_line, split_line) = (solid(ink(style.dark).pair_line), solid(ink(style.dark).split_line));
                 for w in row.windows(2) {
                     let (a, c) = (&reads[w[0]], &reads[w[1]]);
                     if c.start <= a.end {
                         continue;
                     }
                     if style.link_splits && ggv_layout::same_template(a, c) {
-                        b.push(a.end, c.start, mid - 0.5, mid + 0.5, rgba(70, 110, 200, 255), FLAG_SCROLL, ALWAYS);
+                        b.push(a.end, c.start, mid - 0.5, mid + 0.5, split_line, FLAG_SCROLL, ALWAYS);
                     } else if style.view_pairs && ggv_layout::same_pair(a, c) {
                         b.push(a.end, c.start, mid - 0.5, mid + 0.5, pair_line, FLAG_SCROLL, ALWAYS);
                     }
@@ -501,23 +569,25 @@ impl InsertSizes {
 }
 
 /// Pair orientation and insert size, as colours (see `ggv_layout::classify`).
-fn pair_color(r: &AlignedRead, sizes: Option<&InsertSizes>) -> Option<u32> {
+fn pair_color(r: &AlignedRead, sizes: Option<&InsertSizes>, dark: bool) -> Option<u32> {
     use ggv_layout::classify::PairClass::*;
-    Some(match ggv_layout::classify::pair_class(r, sizes.map(|s| (s.low, s.high)))? {
-        OtherContig => rgba(240, 140, 40, 255),
-        RightLeft => rgba(0, 150, 0, 255),
-        LeftLeft => rgba(0, 150, 150, 255),
-        RightRight => rgba(20, 50, 200, 255),
-        Large => rgba(210, 30, 30, 255),
-        Small => rgba(30, 30, 210, 255),
-    })
+    let k = match ggv_layout::classify::pair_class(r, sizes.map(|s| (s.low, s.high)))? {
+        OtherContig => 0,
+        RightLeft => 1,
+        LeftLeft => 2,
+        RightRight => 3,
+        Large => 4,
+        Small => 5,
+    };
+    Some(solid(ink(dark).pair[k]))
 }
 
 /// Coverage bars in height units above the baseline (`FLAG_COV`): the shader scales them each
 /// frame, so autoscaling to the view never rebuilds anything.
-fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, scale: CoverageScale, detail: Detail) {
+fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, scale: CoverageScale, detail: Detail, dark: bool) {
     let bottom = 0.0; // vertices store depth relative to the footer baseline
-    let depth_fill = rgba(112, 160, 181, 255);
+    let k = ink(dark);
+    let depth_fill = solid(k.depth);
     let units = |d: f32| depth_units(d, scale);
 
     match coverage {
@@ -534,7 +604,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
                 // Several bases a pixel: only columns with a real single-base variant (see
                 // `snv_column`), not every column a noisy long-read pileup tips over 20%.
                 for (j, col) in bin.iter().enumerate().filter(|(_, c)| if n >= 4 { snv_column(c) } else { c.depth > 0 && c.mismatch_fraction() >= ALT_THRESHOLD }) {
-                    stack_alleles(b, col, p + j as u64, bottom, units(col.depth as f32));
+                    stack_alleles(b, col, p + j as u64, bottom, units(col.depth as f32), dark);
                 }
             }
         }
@@ -546,7 +616,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
                 let p = view.region.start + i as u64;
                 let total = units(col.depth as f32);
                 if col.mismatch_fraction() >= ALT_THRESHOLD {
-                    stack_alleles(b, col, p, bottom, total);
+                    stack_alleles(b, col, p, bottom, total, dark);
                 } else {
                     b.push(p, p + 1, bottom - total, bottom, depth_fill, FLAG_GAP | FLAG_COV, ALWAYS);
                 }
@@ -558,7 +628,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
             for (i, bin) in bins.iter().enumerate().filter(|(_, b)| b.max > 0) {
                 let x0 = view.region.start + i as u64 * len / n;
                 let x1 = view.region.start + (i as u64 + 1) * len / n;
-                b.push(x0, x1, bottom - units(bin.max as f32), bottom, rgba(170, 197, 211, 255), FLAG_COV, ALWAYS);
+                b.push(x0, x1, bottom - units(bin.max as f32), bottom, solid(k.depth_max), FLAG_COV, ALWAYS);
                 b.push(x0, x1, bottom - units(bin.mean as f32), bottom, depth_fill, FLAG_COV, ALWAYS);
             }
         }
@@ -569,7 +639,7 @@ fn coverage_instances(b: &mut Builder, view: &ViewData, coverage: &Coverage, sca
             for (i, bin) in bins.iter().enumerate().filter(|(_, b)| b.mean > 0.0) {
                 let x0 = view.region.start + i as u64 * len / n;
                 let x1 = view.region.start + (i as u64 + 1) * len / n;
-                b.push(x0, x1, bottom - units(bin.mean as f32), bottom, rgba(160, 175, 200, 255), FLAG_COV, ALWAYS);
+                b.push(x0, x1, bottom - units(bin.mean as f32), bottom, solid(k.depth_estimated), FLAG_COV, ALWAYS);
             }
         }
         Coverage::Unavailable => {}
@@ -585,19 +655,19 @@ const DOWNSAMPLED: u32 = 0xff6e_6e6e;
 
 /// Allele segments share the column's height in proportion to their counts (so the log scale
 /// keeps the proportions readable).
-fn stack_alleles(b: &mut Builder, col: &CoverageColumn, p: u64, bottom: f32, total: f32) {
+fn stack_alleles(b: &mut Builder, col: &CoverageColumn, p: u64, bottom: f32, total: f32, dark: bool) {
     let per_read = total / col.depth.max(1) as f32;
     let mut top = bottom;
     for (k, base) in [b'A', b'C', b'G', b'T', b'N'].into_iter().enumerate() {
         let seg = col.counts[k] as f32 * per_read;
         if seg > 0.0 {
-            b.push(p, p + 1, top - seg, top, base_color(base, 255), FLAG_GAP | FLAG_COV, ALWAYS);
+            b.push(p, p + 1, top - seg, top, base_color(base, 255, dark), FLAG_GAP | FLAG_COV, ALWAYS);
             top -= seg;
         }
     }
     if col.deletions > 0 {
         let seg = col.deletions as f32 * per_read;
-        b.push(p, p + 1, top - seg, top, rgba(112, 160, 181, 255), FLAG_GAP | FLAG_COV, ALWAYS);
+        b.push(p, p + 1, top - seg, top, solid(ink(dark).depth), FLAG_GAP | FLAG_COV, ALWAYS);
     }
 }
 
@@ -613,18 +683,18 @@ pub fn read_fill(r: &AlignedRead, style: Style, sizes: Option<&InsertSizes>) -> 
 pub const MAPQ0_ALPHA: u32 = 95;
 
 fn read_colour(r: &AlignedRead, style: Style, sizes: Option<&InsertSizes>) -> u32 {
-    let grey = rgba(185, 185, 185, 255);
+    let k = ink(style.dark);
+    let grey = solid(k.read);
     match style.color {
         ColorBy::None => grey,
-        ColorBy::Strand if r.reverse => rgba(160, 160, 230, 255),
-        ColorBy::Strand => rgba(230, 160, 160, 255),
+        ColorBy::Strand => solid(k.strand[usize::from(r.reverse)]),
         ColorBy::Haplotype => match r.haplotype {
-            Some(1) => rgba(230, 150, 150, 255),
-            Some(2) => rgba(150, 150, 230, 255),
-            Some(_) => rgba(150, 210, 150, 255),
+            Some(1) => solid(k.haplotype[0]),
+            Some(2) => solid(k.haplotype[1]),
+            Some(_) => solid(k.haplotype[2]),
             None => grey,
         },
-        ColorBy::InsertSize => pair_color(r, sizes).unwrap_or(grey),
+        ColorBy::InsertSize => pair_color(r, sizes, style.dark).unwrap_or(grey),
         ColorBy::BaseMods => grey,
         // Tagged reads by value (when the grouping's tag is another, the colouring has none).
         ColorBy::Tag(t) if style.tag() == Some(t) => r.tag.as_deref().map_or(grey, |v| {
@@ -668,27 +738,20 @@ fn read(b: &mut Builder, r: &AlignedRead, y: f32, h: f32, style: Style, sizes: O
             b.push(r.end, r.end + u64::from(r.soft_clip_right), y, y + h, pale, s, ALWAYS);
         }
         for m in &r.clip_mismatches {
-            let alpha = quality_alpha(m.quality);
-            b.push(m.pos, m.pos + 1, y, y + h, base_color(m.base, alpha), s, (0.0, LETTERS_PPB));
-            if style.detail.letters() {
-                b.push(m.pos, m.pos + 1, y, y + h, rgba(255, 255, 255, alpha / 2 + 60), s, (LETTERS_PPB, f32::INFINITY));
-            }
+            mismatch(b, m, y, h, style);
         }
     }
 
+    let k = ink(style.dark);
     for skip in &r.ref_skips {
-        b.push(skip.pos, skip.pos + u64::from(skip.len), mid, mid + 1.0, rgba(150, 150, 150, 255), s, ALWAYS);
+        b.push(skip.pos, skip.pos + u64::from(skip.len), mid, mid + 1.0, solid(k.skip), s, ALWAYS);
     }
     for d in &r.deletions {
-        let line = if style.dark { rgba(230, 230, 230, 255) } else { rgba(30, 30, 30, 255) };
-        b.push(d.pos, d.pos + u64::from(d.len), mid, mid + 1.0, line, s, ALWAYS);
+        b.push(d.pos, d.pos + u64::from(d.len), y, y + h, solid(k.deletion), s | FLAG_DELETION, ALWAYS);
     }
-    for block in &r.blocks {
-        b.push(block.ref_start, block.ref_start + u64::from(block.len), y, y + h, fill, s, ALWAYS);
-    }
-    if !style.squished {
-        let (anchor, kind) = if r.reverse { (r.start, KIND_ARROW_LEFT) } else { (r.end, KIND_ARROW_RIGHT) };
-        b.push(anchor, anchor, y, y + h, fill, s | kind, ALWAYS);
+    let n = r.blocks.len();
+    for (j, block) in r.blocks.iter().enumerate() {
+        b.push(block.ref_start, block.ref_start + u64::from(block.len), y, y + h, fill, s | block_flags(r, j, n, style), ALWAYS);
     }
 
     if style.color == ColorBy::BaseMods {
@@ -703,18 +766,49 @@ fn read(b: &mut Builder, r: &AlignedRead, y: f32, h: f32, style: Style, sizes: O
     }
 
     for m in &r.mismatches {
-        let alpha = quality_alpha(m.quality);
-        // Bars when zoomed out; when zoomed in, a pale backing for the letter drawn by egui.
-        b.push(m.pos, m.pos + 1, y, y + h, base_color(m.base, alpha), s, (0.0, LETTERS_PPB));
-        if style.detail.letters() {
-            b.push(m.pos, m.pos + 1, y, y + h, rgba(255, 255, 255, alpha / 2 + 60), s, (LETTERS_PPB, f32::INFINITY));
-        }
+        mismatch(b, m, y, h, style);
     }
 
     for ins in r.insertions.iter().filter(|i| style.detail.short_insertions() || i.len >= MIN_INSERTION_ZOOMED_OUT) {
         let lod = if ins.len >= MIN_INSERTION_ZOOMED_OUT { ALWAYS } else { (1.0, f32::INFINITY) };
-        b.push(ins.pos, ins.pos, y, y + h, rgba(138, 94, 161, 255), s | FLAG_MARKER, lod);
+        insertion(b, ins.pos, y, h, style, lod);
     }
+}
+
+/// How block `j` of a read's `n` is drawn: as part of the read's outline, its first and last
+/// closing it, the strand's end shaped to a tip (rows tall enough for one).
+fn block_flags(r: &AlignedRead, j: usize, n: usize, style: Style) -> u32 {
+    let mut f = FLAG_READ;
+    if j == 0 {
+        f |= FLAG_READ_START;
+        if r.reverse && !style.squished {
+            f |= FLAG_TIP_LEFT;
+        }
+    }
+    if j + 1 == n {
+        f |= FLAG_READ_END;
+        if !r.reverse && !style.squished {
+            f |= FLAG_TIP_RIGHT;
+        }
+    }
+    f
+}
+
+/// A mismatch: a bar in its base's colour, faded by quality; zoomed in to letters, a backing
+/// for the letter egui draws (pale on the light theme, a tint of the base on the dark one).
+fn mismatch(b: &mut Builder, m: &ggv_layout::Mismatch, y: f32, h: f32, style: Style) {
+    let alpha = quality_alpha(m.quality);
+    b.push(m.pos, m.pos + 1, y, y + h, base_color(m.base, alpha, style.dark), FLAG_SCROLL, (0.0, LETTERS_PPB));
+    if style.detail.letters() {
+        let backing = if style.dark { base_color(m.base, alpha / 3, true) } else { rgba(255, 255, 255, alpha / 2 + 60) };
+        b.push(m.pos, m.pos + 1, y, y + h, backing, FLAG_SCROLL, (LETTERS_PPB, f32::INFINITY));
+    }
+}
+
+/// An insertion at `pos`: an I-beam, or on squished rows (too short for its caps) a bar.
+fn insertion(b: &mut Builder, pos: u64, y: f32, h: f32, style: Style, lod: (f32, f32)) {
+    let kind = if style.squished { FLAG_MARKER } else { KIND_IBEAM };
+    b.push(pos, pos, y, y + h, solid(ink(style.dark).insertion), FLAG_SCROLL | kind, lod);
 }
 
 /// Zoomed out, a column shows a variant when one alternate base is in at least this share of the
@@ -745,41 +839,34 @@ fn coarse_read(b: &mut Builder, r: &AlignedRead, y: f32, h: f32, style: Style, f
             b.push(r.end, r.end + u64::from(r.soft_clip_right), y, y + h, pale, s, ALWAYS);
         }
     }
+    let k = ink(style.dark);
     for skip in r.ref_skips.iter().filter(|k| u64::from(k.len) >= c.bases) {
-        b.push(skip.pos, skip.pos + u64::from(skip.len), mid, mid + 1.0, rgba(150, 150, 150, 255), s, ALWAYS);
+        b.push(skip.pos, skip.pos + u64::from(skip.len), mid, mid + 1.0, solid(k.skip), s, ALWAYS);
     }
-    let line = if style.dark { rgba(230, 230, 230, 255) } else { rgba(30, 30, 30, 255) };
     for d in r.deletions.iter().filter(|d| u64::from(d.len) >= c.bases) {
-        b.push(d.pos, d.pos + u64::from(d.len), mid, mid + 1.0, line, s, ALWAYS);
+        b.push(d.pos, d.pos + u64::from(d.len), y, y + h, solid(k.deletion), s | FLAG_DELETION, ALWAYS);
     }
     // Blocks joined across gaps under a pixel.
-    let mut bar: Option<(u64, u64)> = None;
+    let mut bars: Vec<(u64, u64)> = Vec::new();
     for block in &r.blocks {
         let (s0, e0) = (block.ref_start, block.ref_start + u64::from(block.len));
-        bar = match bar {
-            Some((a, e)) if s0 < e + c.bases => Some((a, e.max(e0))),
-            Some((a, e)) => {
-                b.push(a, e, y, y + h, fill, s, ALWAYS);
-                Some((s0, e0))
-            }
-            None => Some((s0, e0)),
-        };
+        match bars.last_mut() {
+            Some((_, e)) if s0 < *e + c.bases => *e = (*e).max(e0),
+            _ => bars.push((s0, e0)),
+        }
     }
-    if let Some((a, e)) = bar {
-        b.push(a, e, y, y + h, fill, s, ALWAYS);
-    }
-    if !style.squished {
-        let (anchor, kind) = if r.reverse { (r.start, KIND_ARROW_LEFT) } else { (r.end, KIND_ARROW_RIGHT) };
-        b.push(anchor, anchor, y, y + h, fill, s | kind, ALWAYS);
+    let n = bars.len();
+    for (j, &(a, e)) in bars.iter().enumerate() {
+        b.push(a, e, y, y + h, fill, s | block_flags(r, j, n, style), ALWAYS);
     }
     if style.color == ColorBy::BaseMods {
         mod_bins(b, r, c.bases, y, h);
     }
     for m in r.mismatches.iter().filter(|m| m.pos.checked_sub(c.origin).and_then(|i| c.variable.get(i as usize)).copied().unwrap_or(false)) {
-        b.push(m.pos, m.pos + 1, y, y + h, base_color(m.base, quality_alpha(m.quality)), s, ALWAYS);
+        b.push(m.pos, m.pos + 1, y, y + h, base_color(m.base, quality_alpha(m.quality), style.dark), s, ALWAYS);
     }
     for ins in r.insertions.iter().filter(|i| i.len >= MIN_INSERTION_ZOOMED_OUT) {
-        b.push(ins.pos, ins.pos, y, y + h, rgba(138, 94, 161, 255), s | FLAG_MARKER, ALWAYS);
+        insertion(b, ins.pos, y, h, style, ALWAYS);
     }
 }
 
@@ -824,6 +911,37 @@ mod tests {
             let scan = cols[a..b].iter().map(|c| c.depth).max().unwrap_or(0);
             assert_eq!(ix.max(&cols, a, b), scan, "{a}..{b}");
         }
+    }
+
+    /// WCAG contrast between two colours.
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+        let lum = |c: [u8; 3]| {
+            let ch = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// On the dark theme, every mark on a read (bases, indels) stands out from the read's slate
+    /// and from the background between reads, and the reads themselves stay quiet.
+    #[test]
+    fn dark_marks_stand_out_from_reads() {
+        let k = ink(true);
+        let background = [24, 24, 24];
+        for b in *b"ACGT" {
+            let c = base_text_rgb(b, true);
+            assert!(contrast(c, k.read) >= 3.0, "{}: {:.2}", b as char, contrast(c, k.read));
+            assert!(contrast(c, background) >= 3.0, "{}", b as char);
+        }
+        for (name, c) in [("insertion", k.insertion), ("deletion", k.deletion)] {
+            assert!(contrast(c, k.read) >= 3.0, "{name}: {:.2}", contrast(c, k.read));
+            assert!(contrast(c, background) >= 3.0, "{name}");
+        }
+        assert!(contrast(k.read, background) < 2.0, "reads quieter than the marks on them");
     }
 
     #[test]
@@ -876,18 +994,18 @@ mod tests {
         let sizes = InsertSizes { low: 200, high: 600 };
         let s = Some(&sizes);
         // Normal forward-reverse pair of 400 bp: default grey.
-        assert_eq!(pair_color(&paired(1000, false, 1300, true, 400), s), None);
+        assert_eq!(pair_color(&paired(1000, false, 1300, true, 400), s, false), None);
         // Same pair seen from the reverse mate.
-        assert_eq!(pair_color(&paired(1300, true, 1000, false, -400), s), None);
-        assert_eq!(pair_color(&paired(1000, false, 5000, true, 4100), s), Some(rgba(210, 30, 30, 255)), "too large");
-        assert_eq!(pair_color(&paired(1000, false, 1050, true, 150), s), Some(rgba(30, 30, 210, 255)), "too small");
-        assert_eq!(pair_color(&paired(1000, true, 1300, false, 400), s), Some(rgba(0, 150, 0, 255)), "RL");
+        assert_eq!(pair_color(&paired(1300, true, 1000, false, -400), s, false), None);
+        assert_eq!(pair_color(&paired(1000, false, 5000, true, 4100), s, false), Some(rgba(210, 30, 30, 255)), "too large");
+        assert_eq!(pair_color(&paired(1000, false, 1050, true, 150), s, false), Some(rgba(30, 30, 210, 255)), "too small");
+        assert_eq!(pair_color(&paired(1000, true, 1300, false, 400), s, false), Some(rgba(0, 150, 0, 255)), "RL");
         // Overlapping mates where the reverse one starts first (read-through): not RL.
-        assert_eq!(pair_color(&paired(1000, true, 1020, false, -250), s), None, "overlapping read-through");
-        assert_eq!(pair_color(&paired(1000, false, 1300, false, 400), s), Some(rgba(0, 150, 150, 255)), "LL");
+        assert_eq!(pair_color(&paired(1000, true, 1020, false, -250), s, false), None, "overlapping read-through");
+        assert_eq!(pair_color(&paired(1000, false, 1300, false, 400), s, false), Some(rgba(0, 150, 150, 255)), "LL");
         let mut other = paired(1000, false, 1300, true, 0);
         other.mate = Some(ggv_layout::Mate { same_contig: false, contig_id: 1, pos: 5, reverse: true });
-        assert_eq!(pair_color(&other, s), Some(rgba(240, 140, 40, 255)), "mate elsewhere");
+        assert_eq!(pair_color(&other, s, false), Some(rgba(240, 140, 40, 255)), "mate elsewhere");
     }
 
     #[test]

@@ -2024,7 +2024,8 @@ mod tests {
         assert_eq!(coverage.bottom(), section.bottom());
         assert!(app.rows_under(&layout, point).is_none(), "coverage zooms");
         assert!(app.rows_under(&layout, egui::pos2(500.0, 10.0)).is_none(), "the ruler zooms");
-        app.scroll_rows(hit, 120.0);
+        // Ten rows down, whatever the row pitch.
+        app.scroll_rows(hit, 10.0 * rs.pitch);
         let rs = app.row_scroll(hit, section).unwrap();
         assert_eq!(rs.shown().0, 11);
         assert!(rs.thumb().top() > rs.bar().top());
