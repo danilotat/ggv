@@ -64,6 +64,18 @@ impl Pill {
     }
 }
 
+/// A small uppercase label (a card's kind, a section's title): Inter SemiBold, spaced out a
+/// little, as Spindle sets them.
+fn caps(text: &str, color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &text.to_uppercase(),
+        0.0,
+        egui::TextFormat { font_id: FontId::new(SMALL, crate::fonts::semibold()), color, extra_letter_spacing: SMALL * crate::fonts::CAPS_TRACKING, ..Default::default() },
+    );
+    job
+}
+
 /// The monospace font at `size`.
 fn mono(size: f32) -> FontId {
     FontId::monospace(size)
@@ -104,7 +116,7 @@ pub fn card<R>(ui: &mut Ui, kind: &str, pills: &[Pill], headline: &str, add: imp
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind.to_uppercase()).size(SMALL).strong().color(p.text_muted));
+                ui.label(caps(kind, p.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for x in pills.iter().rev() {
@@ -173,8 +185,8 @@ pub fn section<R>(ui: &mut Ui, title: &str, count: Option<usize>, fold: Fold, ad
         painter.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
         x += 12.0;
     }
-    let font = FontId::new(SMALL, crate::fonts::medium());
-    painter.text(pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, title.to_uppercase(), font, ink);
+    let galley = ui.fonts_mut(|f| f.layout_job(caps(title, ink)));
+    painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
     if let Some(n) = count {
         painter.text(rect.right_center(), egui::Align2::RIGHT_CENTER, n.to_string(), mono(SMALL), p.text_muted);
     }

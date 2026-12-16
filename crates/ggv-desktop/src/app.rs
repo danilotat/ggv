@@ -2645,7 +2645,7 @@ impl App {
 
             // Genomic coordinates: the locus box leads, a search field with its icon inside.
             let locus_w = fit.locus_w;
-            // Monospace: Figtree's digits are proportional, so coordinates would jitter as they
+            // Monospace: Inter's digits are proportional, so coordinates would jitter as they
             // change (see fonts.rs).
             self.locus_keys(ui);
             let edit = ui.add(
@@ -3388,7 +3388,7 @@ impl App {
     /// name ran underneath it). The full name is on the header's hover.
     /// It ends before `right` (what [`Self::header_rows`] leaves).
     fn header_title(&self, painter: &egui::Painter, section: Rect, hit: Hit, text: String, right: f32) -> Rect {
-        let font = FontId::new(13.5, crate::fonts::medium());
+        let font = FontId::new(13.5, crate::fonts::semibold());
         let color = self.header_ink(hit).text;
         let room = (right - (section.left() + 8.0)).max(0.0);
         let galley = context_menu::truncated(painter, &text, font, color, room);
