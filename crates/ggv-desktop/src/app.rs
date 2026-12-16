@@ -2702,7 +2702,7 @@ impl App {
 
             // Files.
             let open_button = theme::menu_button(ui, Icon::Folder, "Open", fit.compact);
-            let (open_r, _) = theme::group(ui, |ui| egui::containers::menu::MenuButton::from_button(open_button).ui(ui, |ui| {
+            let (open_r, _) = theme::group(ui, |ui| egui::containers::menu::MenuButton::from_button(open_button).config(crate::fonts::menu_config()).ui(ui, |ui| {
                 for (label, action) in [
                     ("Alignments (BAM, CRAM)…", actions::Action::AddBam),
                     ("Variants (VCF, BCF)…", actions::Action::AddVcf),
@@ -2815,7 +2815,7 @@ impl App {
             theme::name_menu(&reads_r, fit.compact, "Reads");
             self.tag_input = tag_buf;
             if let Some(variants_button) = variants_button {
-                let (variants_r, _) = egui::containers::menu::MenuButton::from_button(variants_button).ui(ui, |ui| {
+                let (variants_r, _) = egui::containers::menu::MenuButton::from_button(variants_button).config(crate::fonts::menu_config()).ui(ui, |ui| {
                     if ui.button("< Previous variant").on_hover_text("Previous variant (Ctrl+B)").clicked() {
                         self.seek_variant(false, None);
                     }
@@ -5210,7 +5210,7 @@ fn group_options(ui: &mut egui::Ui, value: &mut ggv_layout::GroupBy, pos: u64, t
 /// Menus whose settings you change several at a time stay open until you click elsewhere
 /// (or press Escape); an action that opens a window still closes them itself.
 fn keep_open() -> egui::containers::menu::MenuConfig {
-    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+    crate::fonts::menu_config().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
 /// The build an annotation file's name declares (`hg38.ncbiRefSeq.gtf.gz`, `gencode.v44.GRCh38...`,

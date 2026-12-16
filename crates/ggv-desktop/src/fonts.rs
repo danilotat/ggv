@@ -31,6 +31,27 @@ pub fn semibold() -> FontFamily {
 /// 0.04em).
 pub const CAPS_TRACKING: f32 = 0.04;
 
+/// Popups (tool and details windows) and menus: a step smaller than the rest of the interface,
+/// as Spindle sets them. What tracks draw has its own sizes and stays as it is.
+pub fn compact(style: &mut egui::Style) {
+    for (text, size) in [(TextStyle::Small, 10.5), (TextStyle::Body, 13.0), (TextStyle::Button, 13.0), (TextStyle::Heading, 17.0), (TextStyle::Monospace, 12.0)] {
+        if let Some(font) = style.text_styles.get_mut(&text) {
+            font.size = size;
+        }
+    }
+}
+
+/// A menu's style: egui's, with [`compact`] text. Submenus take their menu's.
+pub fn menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    compact(style);
+}
+
+/// The config every menu opens with (see [`menu_style`]).
+pub fn menu_config() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().style(menu_style)
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [

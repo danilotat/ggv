@@ -18,8 +18,8 @@ pub const MARGIN: i8 = 12;
 pub const GAP: f32 = 8.0;
 /// The narrowest a tool window gets by default.
 pub const MIN_WIDTH: f32 = 280.0;
-/// The title's size: body text, one step up.
-const TITLE_SIZE: f32 = 14.5;
+/// The title's size: the window's (compact) body text, one step up.
+const TITLE_SIZE: f32 = 13.5;
 
 /// Where a tool window opens.
 enum Spot {
@@ -138,6 +138,7 @@ impl<'a> ToolWindow<'a> {
                     .inner_margin(Margin::same(MARGIN))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = GAP;
+                        crate::fonts::compact(ui.style_mut());
                         add(ui)
                     })
                     .inner

@@ -243,7 +243,7 @@ impl App {
                             }
                         }
                         variants if !variants.is_empty() => {
-                            ui.menu_button("Inspect breakpoints", |ui| {
+                            egui::containers::menu::MenuButton::new("Inspect breakpoints").config(crate::fonts::menu_config()).ui(ui, |ui| {
                                 for variant in variants {
                                     if ui.button(&variant.label).clicked() {
                                         inspection = Some(variant.clone());

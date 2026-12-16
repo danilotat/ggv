@@ -31,6 +31,13 @@ const READ_H: f32 = 20.0;
 const MARGIN: f32 = 5.0;
 /// The tallest a submenu grows before it scrolls (an INFO field per row can be many).
 const SUB_MAX_H: f32 = 360.0;
+/// Text sizes, a step under the rest of the interface (see `fonts::compact`): the position line,
+/// a row's label, a row's current value, its keys, and the read's name.
+const TITLE_SIZE: f32 = 12.5;
+const LABEL_SIZE: f32 = 12.5;
+const VALUE_SIZE: f32 = 11.5;
+const KEYS_SIZE: f32 = 11.0;
+const NAME_SIZE: f32 = 11.0;
 
 /// The open menu: where it was opened and what was under the pointer.
 #[derive(Clone, Debug)]
@@ -454,6 +461,7 @@ impl App {
         let mut hovered_row = None;
         let frame = |ui: &egui::Ui| egui::Frame::popup(ui.style()).inner_margin(MARGIN - 1.0);
         let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(at).constrain(false).show(ctx, |ui| {
+            crate::fonts::compact(ui.style_mut());
             frame(ui).show(ui, |ui| {
                 ui.set_width(MENU_W - 2.0 * MARGIN);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -506,6 +514,7 @@ impl App {
             let mut picked = None;
             let mut tag_rect = None;
             let sub_area = egui::Area::new(id.with("sub")).order(egui::Order::Foreground).fixed_pos(pos).constrain(false).show(ctx, |ui| {
+            crate::fonts::compact(ui.style_mut());
                 frame(ui).show(ui, |ui| {
                     ui.set_width(SUB_W - 2.0 * MARGIN);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -558,7 +567,7 @@ impl App {
             pos2(rect.left() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             format!("{name}:{}", commas(m.base + 1)),
-            FontId::new(13.5, crate::fonts::medium()),
+            FontId::new(TITLE_SIZE, crate::fonts::medium()),
             p.text,
         );
         let Some(read) = &m.read else { return true };
@@ -566,7 +575,7 @@ impl App {
         let hovered = r.hovered() || ui.rect_contains_pointer(rect);
         let copy = Rect::from_min_max(pos2(rect.right() - 46.0, rect.top() + 1.0), pos2(rect.right() - 4.0, rect.bottom() - 1.0));
         let room = if hovered { copy.left() - 6.0 } else { rect.right() - 8.0 } - (rect.left() + 8.0);
-        let font = FontId::monospace(11.5);
+        let font = FontId::monospace(NAME_SIZE);
         let galley = truncated(ui.painter(), &read.name, font, p.text_muted, room);
         ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, p.text_muted);
         if hovered {
@@ -599,7 +608,7 @@ impl App {
             painter.rect_filled(rect, theme::RADIUS, p.hover);
         }
         let y = rect.center().y;
-        painter.text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, &label, FontId::proportional(13.0), p.text);
+        painter.text(pos2(rect.left() + 8.0, y), Align2::LEFT_CENTER, &label, FontId::proportional(LABEL_SIZE), p.text);
         let mut right = rect.right() - 8.0;
         match e {
             Entry::Toggle(_) | Entry::PassOnly(_) => {
@@ -619,8 +628,8 @@ impl App {
                 let chevron = Rect::from_center_size(pos2(right - 4.0, y), vec2(8.0, 12.0));
                 chevron_right(painter, chevron, p.text_muted);
                 let value = self.sub_value(sub);
-                let room = chevron.left() - 8.0 - (rect.left() + 8.0 + text_w(ui, &label, 13.0) + 16.0);
-                let galley = truncated(ui.painter(), &value, FontId::proportional(12.0), p.text_muted, room.max(0.0));
+                let room = chevron.left() - 8.0 - (rect.left() + 8.0 + text_w(ui, &label, LABEL_SIZE) + 16.0);
+                let galley = truncated(ui.painter(), &value, FontId::proportional(VALUE_SIZE), p.text_muted, room.max(0.0));
                 painter.galley(pos2(chevron.left() - 8.0 - galley.size().x, y - galley.size().y / 2.0), galley, p.text_muted);
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, format!("{label}: {}", self.sub_value(sub))));
                 return (r, rect);
@@ -628,7 +637,7 @@ impl App {
             _ => r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, &label)),
         }
         if let Some(k) = e.action().and_then(Action::keys) {
-            painter.text(pos2(right, y), Align2::RIGHT_CENTER, super::actions::keys_label(k), FontId::proportional(11.5), p.text_muted);
+            painter.text(pos2(right, y), Align2::RIGHT_CENTER, super::actions::keys_label(k), FontId::proportional(KEYS_SIZE), p.text_muted);
         }
         (r, rect)
     }
@@ -649,7 +658,7 @@ impl App {
             checkmark(painter, Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(10.0, 10.0)), p.accent);
         }
         let label = self.opt_label(o);
-        painter.text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, &label, FontId::proportional(13.0), if active { p.accent_text } else { p.text });
+        painter.text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, &label, FontId::proportional(LABEL_SIZE), if active { p.accent_text } else { p.text });
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, active, &label));
         if let (Opt::Sites(SiteColor::Info(id)), Sub::Sites(i)) = (o, sub)
             && let Some(f) = self.variants.get(i).and_then(|v| v.info_fields.iter().find(|f| &f.id == id))
@@ -674,7 +683,7 @@ impl App {
         if active {
             checkmark(ui.painter(), Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(10.0, 10.0)), p.accent);
         }
-        ui.painter().text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, "Tag", FontId::proportional(13.0), if active { p.accent_text } else { p.text });
+        ui.painter().text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, "Tag", FontId::proportional(LABEL_SIZE), if active { p.accent_text } else { p.text });
         let field = Rect::from_min_size(pos2(rect.left() + 64.0, rect.top() + 3.0), vec2(44.0, ROW_H - 6.0));
         let edit = ui.put(field, egui::TextEdit::singleline(&mut self.tag_input).char_limit(2).hint_text("CB"));
         if focus_field {
@@ -684,7 +693,7 @@ impl App {
             pos2(rect.right() - 8.0, rect.center().y),
             Align2::RIGHT_CENTER,
             "any read tag",
-            FontId::proportional(11.5),
+            FontId::proportional(KEYS_SIZE),
             p.text_muted,
         );
         (r.on_hover_text("Any read tag: CB (cell barcode), PS (phase set), UB, MI, an aligner's own..."), field)

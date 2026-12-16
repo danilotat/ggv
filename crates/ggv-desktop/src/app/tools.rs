@@ -1672,7 +1672,7 @@ impl App {
                 egui::Grid::new(("compare-grid", c.a)).num_columns(2).show(ui, |ui| {
                     for (label, which) in [("A", &mut c.a), ("B", &mut c.b)] {
                         ui.label(label);
-                        egui::ComboBox::from_id_salt(("compare", label)).width(280.0).selected_text(names.get(*which).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("compare", label)).popup_style(crate::fonts::menu_style.into()).width(280.0).selected_text(names.get(*which).cloned().unwrap_or_default()).show_ui(ui, |ui| {
                             for (i, n) in names.iter().enumerate() {
                                 ui.selectable_value(which, i, n);
                             }

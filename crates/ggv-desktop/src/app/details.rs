@@ -10,7 +10,7 @@ use egui::collapsing_header::CollapsingState;
 use crate::theme;
 
 /// Small text: a card's kind, a section's title, a pill, a chip.
-const SMALL: f32 = 11.0;
+const SMALL: f32 = 10.5;
 /// A section's title row.
 const SECTION_H: f32 = 18.0;
 /// The most characters of a chip's value shown; the rest is on its hover.
