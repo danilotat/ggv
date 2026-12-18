@@ -6,7 +6,7 @@ MCP server) and `ggv-desktop` (the viewer), an installer, this README, the LICEN
 inside). To check
 a download, compare `sha256sum <file>` (`Get-FileHash <file>` on Windows) with the release's
 `SHA256SUMS`. `ggv --version` prints the exact build:
-`ggv 0.10.1+dt.1 (danilotat/ggv fork, commit 36ffdb316176, x86_64-pc-windows-msvc)`; give that line in bug reports.
+`ggv 0.11.0+dt.1 (danilotat/ggv fork, commit 36ffdb316176, x86_64-pc-windows-msvc)`; give that line in bug reports.
 
 | System | Package | Needs |
 |---|---|---|

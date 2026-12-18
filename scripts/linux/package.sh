@@ -17,7 +17,7 @@ if [ "${1:-}" != "--no-build" ]; then
 fi
 target="${CARGO_TARGET_DIR:-$root/target}/release"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-# Build metadata (0.10.1+dt.1): '+' becomes '-' in file names, which release downloads keep as is.
+# Build metadata (0.11.0+dt.1): '+' becomes '-' in file names, which release downloads keep as is.
 version=$(printf %s "$version" | tr + -)
 arch=$(uname -m)
 name="ggv-$version-linux-$arch"
