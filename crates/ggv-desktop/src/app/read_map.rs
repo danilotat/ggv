@@ -2,7 +2,8 @@
 //! (its strand a tip), its soft clips either side (dashed, `109S` over them), its mate (dashed:
 //! where it starts is known, its length is not, so it is worked out from TLEN or taken as the
 //! read's) with the template length on the line between them, and its split parts (SA) on a
-//! lane below. All to scale on the read's contig; a mate or part on another contig, or too far
+//! lane below. A mate overlapping the read (an insert shorter than the two reads) gets a lane of
+//! its own under the read, the overlap shaded across both. All to scale on the read's contig; a mate or part on another contig, or too far
 //! to share the scale, sits past a break (`//`) on the right with its place written under it.
 //! Over it, the pair's class as a pill (proper pair, orientation, insert size); under it, what
 //! each box is. Clicking the mate or a part goes there.
@@ -37,10 +38,12 @@ pub struct Piece {
     pub label: String,
 }
 
-/// A box placed in the map, on its lane (0: the read, its clips and mate; 1: split parts).
+/// A box placed in the map, on its lane (0: the read, its clips and mate; then the mate when it
+/// overlaps the read; then split parts).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub piece: Piece,
+    pub lane: usize,
     pub rect: Rect,
     /// Past the break: on another contig, or too far for the scale.
     pub far: bool,
@@ -132,14 +135,51 @@ fn near_limit(read_len: u64) -> u64 {
     (20 * read_len).max(2_000)
 }
 
+/// Whether the mate overlaps the read or its clips on the read's contig: it then takes a lane
+/// of its own, under the read.
+fn mate_overlaps(pieces: &[Piece]) -> bool {
+    let Some(read) = pieces.iter().find(|p| p.kind == Kind::Read) else { return false };
+    let own = || pieces.iter().filter(|p| matches!(p.kind, Kind::Read | Kind::Clip));
+    let (lo, hi) = (own().map(|p| p.start).min().unwrap_or(read.start), own().map(|p| p.end).max().unwrap_or(read.end));
+    pieces.iter().any(|p| p.kind == Kind::Mate && p.contig == read.contig && p.start < hi && lo < p.end)
+}
+
+/// Each piece's lane: the read and its clips on 0, the mate there too unless it overlaps them
+/// (then 1), split parts on the next.
+fn lane_of(kind: Kind, mate_own_lane: bool) -> usize {
+    match kind {
+        Kind::Read | Kind::Clip => 0,
+        Kind::Mate => usize::from(mate_own_lane),
+        Kind::Split => 1 + usize::from(mate_own_lane),
+    }
+}
+
+/// How many lanes the map of `pieces` takes.
+pub fn lanes(pieces: &[Piece]) -> usize {
+    let own = mate_overlaps(pieces);
+    pieces.iter().map(|p| lane_of(p.kind, own) + 1).max().unwrap_or(1)
+}
+
+/// Where the read and its mate overlap (0-based, half-open), when the mate has a lane of its own.
+pub fn overlap(pieces: &[Piece]) -> Option<(u64, u64)> {
+    if !mate_overlaps(pieces) {
+        return None;
+    }
+    let read = pieces.iter().find(|p| p.kind == Kind::Read)?;
+    let mate = pieces.iter().find(|p| p.kind == Kind::Mate)?;
+    let (a, b) = (read.start.max(mate.start), read.end.min(mate.end));
+    (a < b).then_some((a, b))
+}
+
 /// Places `pieces` in `area` (lanes from its top): the read's neighbourhood to scale, the rest
 /// past a break. Returns the boxes and where the break is, if there is one.
 pub fn place(pieces: &[Piece], area: Rect) -> (Vec<Placed>, Option<f32>) {
     let Some(read) = pieces.iter().find(|p| p.kind == Kind::Read) else { return (Vec::new(), None) };
     let limit = near_limit(read.end - read.start);
     let near = |p: &Piece| p.contig == read.contig && p.start.abs_diff(read.start) <= limit && p.end.abs_diff(read.end) <= limit;
-    let lane = |p: &Piece| if p.kind == Kind::Split { 1.0 } else { 0.0 };
-    let lane_y = |p: &Piece| area.top() + lane(p) * (BOX_H + LANE_GAP);
+    let mate_own_lane = mate_overlaps(pieces);
+    let lane = |p: &Piece| lane_of(p.kind, mate_own_lane);
+    let lane_y = |p: &Piece| area.top() + lane(p) as f32 * (BOX_H + LANE_GAP);
 
     let far: Vec<&Piece> = pieces.iter().filter(|p| !near(p)).collect();
     let local_right = if far.is_empty() { area.right() } else { area.left() + area.width() * LOCAL_SHARE };
@@ -157,7 +197,7 @@ pub fn place(pieces: &[Piece], area: Rect) -> (Vec<Placed>, Option<f32>) {
             let c = (x0 + x1) / 2.0;
             (x0, x1) = (c - 1.5, c + 1.5);
         }
-        out.push(Placed { piece: p.clone(), rect: Rect::from_min_max(pos2(x0, lane_y(p)), pos2(x1, lane_y(p) + BOX_H)), far: false });
+        out.push(Placed { piece: p.clone(), lane: lane(p), rect: Rect::from_min_max(pos2(x0, lane_y(p)), pos2(x1, lane_y(p) + BOX_H)), far: false });
     }
     if far.is_empty() {
         return (out, None);
@@ -165,13 +205,13 @@ pub fn place(pieces: &[Piece], area: Rect) -> (Vec<Placed>, Option<f32>) {
     // Past the break: each lane's boxes side by side, equal widths.
     let brk = local_right + 10.0;
     let from = brk + 10.0;
-    for l in [0.0, 1.0] {
+    for l in 0..lanes(pieces) {
         let row: Vec<&&Piece> = far.iter().filter(|p| lane(p) == l).collect();
         let n = row.len() as f32;
         let w = ((area.right() - from - 6.0 * (n - 1.0).max(0.0)) / n.max(1.0)).max(8.0);
         for (k, p) in row.into_iter().enumerate() {
             let x0 = from + k as f32 * (w + 6.0);
-            out.push(Placed { piece: (*p).clone(), rect: Rect::from_min_max(pos2(x0, lane_y(p)), pos2(x0 + w, lane_y(p) + BOX_H)), far: true });
+            out.push(Placed { piece: (*p).clone(), lane: l, rect: Rect::from_min_max(pos2(x0, lane_y(p)), pos2(x0 + w, lane_y(p) + BOX_H)), far: true });
         }
     }
     (out, Some(brk))
@@ -229,13 +269,18 @@ fn dashed_rect(painter: &egui::Painter, r: Rect, stroke: Stroke) {
 pub fn show(ui: &mut Ui, r: &AlignedRead, contig: &str, contigs: &[String], bounds: Option<(u32, u32)>) -> Option<(String, u64)> {
     let p = theme::palette(ui);
     let pieces = pieces(r, contig, contigs);
+    let overlap = overlap(&pieces);
     ui.horizontal(|ui| {
         details::pill(ui, &pair_pill(r, bounds));
         if r.mate.is_some_and(|m| m.same_contig) && r.template_length != 0 {
             ui.label(egui::RichText::new(format!("TLEN {:+} bp", r.template_length)).font(FontId::monospace(SMALL + 1.0)).color(link_color(ui)));
         }
+        if let Some((a, b)) = overlap {
+            ui.label(egui::RichText::new(format!("mates overlap {} bp", commas(b - a))).font(FontId::monospace(SMALL + 1.0)).color(p.text_muted))
+                .on_hover_text("The insert is shorter than the two reads: the mates read the same bases (estimated from TLEN)");
+        }
     });
-    let lanes = if pieces.iter().any(|x| x.kind == Kind::Split) { 2.0 } else { 1.0 };
+    let lanes = lanes(&pieces) as f32;
     let height = ABOVE + lanes * BOX_H + (lanes - 1.0) * LANE_GAP + BELOW;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let lanes_area = Rect::from_min_max(pos2(rect.left() + 2.0, rect.top() + ABOVE), pos2(rect.right() - TIP - 2.0, rect.bottom() - BELOW));
@@ -246,7 +291,9 @@ pub fn show(ui: &mut Ui, r: &AlignedRead, contig: &str, contigs: &[String], boun
     // The template line: from the read to its mate, TLEN over it when there is room.
     let read = placed.iter().find(|x| x.piece.kind == Kind::Read);
     let mate = placed.iter().find(|x| x.piece.kind == Kind::Mate);
-    if let (Some(read), Some(mate)) = (read, mate) {
+    if let (Some(read), Some(mate)) = (read, mate)
+        && read.lane == mate.lane
+    {
         let y = read.rect.center().y;
         let (a, b) = if mate.rect.left() >= read.rect.right() {
             (read.rect.right() + if read.piece.reverse { 0.0 } else { TIP }, mate.rect.left())
@@ -257,6 +304,15 @@ pub fn show(ui: &mut Ui, r: &AlignedRead, contig: &str, contigs: &[String], boun
             painter.extend(Shape::dashed_line(&[pos2(a, y), pos2(b, y)], Stroke::new(1.0, link_color(ui)), 4.0, 3.0));
         }
     }
+    // The overlap of the read and its mate (on lanes of their own): shaded across both.
+    if let (Some(read), Some(mate), Some((a, b))) = (read, mate, overlap) {
+        let to_x = |pos: u64| read.rect.left() + (pos - read.piece.start) as f32 / (read.piece.end - read.piece.start).max(1) as f32 * read.rect.width();
+        let band = Rect::from_min_max(pos2(to_x(a), read.rect.top() - 3.0), pos2(to_x(b), mate.rect.bottom() + 3.0));
+        painter.rect_filled(band, CornerRadius::same(2), link_color(ui).gamma_multiply(0.12));
+        for x in [band.left(), band.right()] {
+            painter.extend(Shape::dashed_line(&[pos2(x, band.top()), pos2(x, band.bottom())], Stroke::new(1.0, link_color(ui)), 3.0, 2.0));
+        }
+    }
     // The break: a gap marked `//` on lane 0's line.
     if let Some(x) = brk {
         let y = lanes_area.top() + BOX_H / 2.0;
@@ -265,7 +321,7 @@ pub fn show(ui: &mut Ui, r: &AlignedRead, contig: &str, contigs: &[String], boun
         }
     }
 
-    let mut under_right = [f32::NEG_INFINITY; 2];
+    let mut under_right = vec![f32::NEG_INFINITY; lanes as usize];
     for x in &placed {
         let c = color(x.piece.kind, ui);
         let r0 = x.rect;
@@ -292,7 +348,7 @@ pub fn show(ui: &mut Ui, r: &AlignedRead, contig: &str, contigs: &[String], boun
         // Where it starts, under it (with the contig past the break), unless that would run
         // into the previous one on its lane.
         if x.piece.kind != Kind::Clip {
-            let lane = usize::from(x.piece.kind == Kind::Split);
+            let lane = x.lane;
             let text = if x.far { format!("{}:{}", x.piece.contig, commas(x.piece.start + 1)) } else { commas(x.piece.start + 1) };
             let g = painter.layout_no_wrap(text, font.clone(), p.text_muted);
             let lx = r0.left().max(rect.left()).min(rect.right() - g.size().x);
@@ -436,6 +492,31 @@ mod tests {
         assert!(near.iter().all(|p| p.rect.right() < brk));
         assert_eq!(pair_pill(&r, None).tone, Tone::Bad);
         assert_eq!(pieces.iter().find(|p| p.kind == Kind::Mate).unwrap().contig, "chr9");
+    }
+
+    /// A short insert: the mate overlaps the read, so it goes on a lane of its own under it,
+    /// the overlap marked; a split part moves down a lane.
+    #[test]
+    fn an_overlapping_mate_gets_its_own_lane() {
+        let mut r = read(80_209_554, 80_209_653, 0x1 | 0x2 | 0x20 | 0x40);
+        r.template_length = 99;
+        r.mate = Some(Mate { same_contig: true, contig_id: 0, pos: 80_209_554, reverse: true });
+        let contigs = vec!["chr17".to_owned()];
+        let mut ps = pieces(&r, "chr17", &contigs);
+        assert_eq!((lanes(&ps), overlap(&ps)), (2, Some((80_209_554, 80_209_653))));
+        let (placed, _) = place(&ps, area());
+        let [read, mate] = &placed[..] else { panic!() };
+        assert_eq!((read.lane, mate.lane), (0, 1));
+        assert!(mate.rect.top() >= read.rect.bottom());
+        ps.push(Piece { kind: Kind::Split, contig: "chr17".into(), start: 80_210_000, end: 80_210_050, reverse: false, label: String::new() });
+        assert_eq!(lanes(&ps), 3);
+        assert_eq!(place(&ps, area()).0.iter().find(|p| p.piece.kind == Kind::Split).unwrap().lane, 2);
+
+        // Apart, the mate shares the read's lane.
+        r.mate = Some(Mate { same_contig: true, contig_id: 0, pos: 80_209_800, reverse: true });
+        r.template_length = 345;
+        let ps = pieces(&r, "chr17", &contigs);
+        assert_eq!((lanes(&ps), overlap(&ps)), (1, None));
     }
 
     #[test]
